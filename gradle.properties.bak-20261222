@@ -1,0 +1,14 @@
+# 当前 VPS 物理内存较小，限制 Gradle / Kotlin 守护进程堆大小，避免 OOM。
+org.gradle.jvmargs=-Xmx1280m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8
+kotlin.daemon.jvmargs=-Xmx1024m
+org.gradle.parallel=false
+org.gradle.workers.max=2
+org.gradle.caching=true
+org.gradle.configuration-cache=false
+
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+
+# 国内 Maven 镜像开关：false 使用 Google Maven + Maven Central；网络较慢时改为 true。
+useAliyunMirror=false

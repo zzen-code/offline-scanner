@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">离线扫描</string>
+    <color name="ic_launcher_background">#0E5B4A</color>
+    <color name="window_background">#F7F4ED</color>
+</resources>

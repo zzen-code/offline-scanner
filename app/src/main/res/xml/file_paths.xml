@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 只暴露应用私有目录下的扫描件目录，供后续导出 PDF 时通过 FileProvider 分享。 -->
+    <files-path
+        name="scans"
+        path="scans/" />
+</paths>
