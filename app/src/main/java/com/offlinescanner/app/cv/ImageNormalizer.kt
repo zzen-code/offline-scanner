@@ -47,16 +47,18 @@ object ImageNormalizer {
             throw IOException("不支持的图片格式或图片已损坏")
         }
 
-        val orientation = runCatching {
+        val rawOrientation = runCatching {
             ExifInterface(sourceFile.absolutePath).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION,
                 ExifInterface.ORIENTATION_NORMAL,
             )
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        }.getOrNull()
+        val orientation = rawOrientation ?: ExifInterface.ORIENTATION_NORMAL
         val isJpeg = bounds.outMimeType.equals("image/jpeg", ignoreCase = true)
         val needsOrientation = orientation != ExifInterface.ORIENTATION_NORMAL &&
             orientation != ExifInterface.ORIENTATION_UNDEFINED
-        val needsReencode = needsOrientation || !isJpeg
+        // JPEG 的 EXIF 无法读取时也不原样拷贝，而是按默认正向重编码，避免把未知方向标记带入原图。
+        val needsReencode = needsOrientation || rawOrientation == null || !isJpeg
 
         val targetDir = targetFile.parentFile ?: throw IOException("输出目录无效")
         if (!targetDir.exists() && !targetDir.mkdirs()) {

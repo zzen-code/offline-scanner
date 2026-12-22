@@ -19,7 +19,7 @@
 | CameraX | 1.4.1 | 稳定版，支持 `ResolutionSelector` 与最高分辨率策略 |
 | compileSdk / targetSdk | 35 / 35 | Android 15 稳定 SDK |
 | minSdk | 26 | 项目硬性要求 Android 8.0+ |
-| ABI 过滤 | 仅 `arm64-v8a` | 为阶段二 OpenCV 原生库预留；阶段一没有 `.so` |
+| ABI 过滤 | 仅 `arm64-v8a` | 为阶段二 OpenCV 原生库预留；阶段一 APK 中仅含 AndroidX/CameraX 自带的 3 个 arm64 `.so` |
 
 本 VPS 不具备 `sudo`，JDK、Android SDK 与 Gradle 均安装在当前用户目录：
 
@@ -52,7 +52,7 @@ APK 输出：`app/build/outputs/apk/debug/app-debug.apk`。
 
 ### 镜像开关
 
-- Maven：`settings.gradle.kts` 同时支持阿里云镜像。默认 `gradle.properties` 中 `useAliyunMirror=false`，使用 Google Maven + Maven Central；国内网络较慢时改为 `true`。
+- Maven：`settings.gradle.kts` 同时支持阿里云镜像。本 VPS 实测官方源下载较慢，`gradle.properties` 中默认 `useAliyunMirror=true`；如网络条件好、希望直连 Google Maven / Maven Central，改为 `false` 即可。
 - Gradle Wrapper：`gradle/wrapper/gradle-wrapper.properties` 默认使用腾讯云镜像并校验官方 SHA-256。如需官方源，把 `distributionUrl` 改为
   `https://services.gradle.org/distributions/gradle-8.9-bin.zip`，校验和不变。
 
@@ -131,7 +131,7 @@ pdf/         阶段二预留
 - 未声明 `INTERNET` 权限，应用没有联网能力。
 - 不引入 Google Play 服务（GMS）、Firebase、ML Kit、广告或云 API。
 - 当前仅依赖 AndroidX、Kotlin 标准库、Kotlinx Serialization、CameraX、ExifInterface。
-- 阶段一不下载任何外部模型权重或原生 AAR；未创建任何空模型/占位文件。
+- 阶段一不下载任何外部模型权重，不引入 OpenCV / OCR 原生 SDK；未创建任何空模型、假权重或假占位逻辑。
 - 应用关闭系统备份（`allowBackup=false`），扫描件保存在应用私有目录，其他应用无法直接访问。
 
 ## 6. 阶段边界

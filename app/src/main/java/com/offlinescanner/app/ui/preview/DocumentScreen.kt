@@ -62,7 +62,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinescanner.app.R
-import com.offlinescanner.app.data.DocumentMeta
 import com.offlinescanner.app.data.MAX_IMPORT_IMAGES
 import com.offlinescanner.app.data.PageMeta
 import com.offlinescanner.app.data.displayName

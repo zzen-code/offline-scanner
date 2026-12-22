@@ -16,7 +16,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,7 +27,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -206,7 +204,12 @@ private fun CameraContent(
             },
             onError = { throwable ->
                 cameraReady = false
-                cameraError = "请关闭占用相机的应用后重试"
+                val rawMessage = throwable.message.orEmpty()
+                cameraError = when {
+                    "前置摄像头" in rawMessage -> "设备没有可用的前置摄像头"
+                    "后置摄像头" in rawMessage -> "设备没有可用的后置摄像头"
+                    else -> "请关闭占用相机的应用后重试"
+                }
                 app.diagnostics.error("Camera", "CameraX 绑定失败（lensFacing=$lensFacing）", throwable)
             },
         )
@@ -398,7 +401,7 @@ private fun CameraContent(
                 if (captureInFlight || uiState.saving) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(30.dp),
-                        color = MaterialTheme.colorScheme.primary,
+                        color = Color(0xFF0E5B4A),
                         strokeWidth = 3.dp,
                     )
                 }

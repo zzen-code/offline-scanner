@@ -27,7 +27,8 @@ class CameraController(context: Context) {
     private val appContext = context.applicationContext
     private val mainExecutor = ContextCompat.getMainExecutor(appContext)
 
-    val previewView: PreviewView = PreviewView(appContext).apply {
+    // PreviewView 使用 Activity 的 Context 创建（Compose 的 LocalContext），避免无主题的 Application Context 带来的兼容问题。
+    val previewView: PreviewView = PreviewView(context).apply {
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         scaleType = PreviewView.ScaleType.FILL_CENTER
     }

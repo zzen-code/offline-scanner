@@ -16,6 +16,12 @@ android {
         versionCode = 1
         versionName = "0.1.0-stage1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // 后续阶段引入 OpenCV/OCR 等原生库时，只保留 arm64-v8a。
+        // 阶段一未引入 OpenCV；APK 中仅含 AndroidX/CameraX 自带的 arm64-v8a 原生库。
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -40,12 +46,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-    }
-
-    // 后续阶段引入 OpenCV 等原生库时，只保留 arm64-v8a。
-    // 阶段一没有 .so 文件，因此 APK 目前不包含任何 ABI 专属库。
-    ndk {
-        abiFilters += listOf("arm64-v8a")
     }
 
     packaging {
