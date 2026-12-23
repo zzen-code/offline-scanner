@@ -44,25 +44,44 @@ data class PagePreviewResult(
  */
 object PageProcessor {
 
-    const val PROCESSED_JPEG_QUALITY = 92
-    private const val MAX_PREVIEW_INPUT_DIMENSION = 1200
+    const val PROCESSED_JPEG_QUALITY = 95
+    const val PREVIEW_LONG_EDGE = 1600
+    private const val DETECTION_SAMPLE_DIMENSION = 2000
+    private const val MAX_PREVIEW_INPUT_DIMENSION = 2400
 
-    fun detectRawCorners(rawFile: File): DetectionResult? {
+    /** 成品/预览去阴影归一化目标与阴影像素最大增益；限制暗部噪声放大倍数。 */
+    private const val NORMALIZE_TARGET = 248.0
+    private const val MAX_SHADOW_GAIN = 4.5
+    private const val LEVELS_LOW_PERCENTILE = 0.02
+    private const val LEVELS_HIGH_PERCENTILE = 0.85
+
+    /**
+     * 裁剪页专用自动找边：先解码约 2000px 的高质量采样图，再用长边 1280px 工作图检测，
+     * 比相机实时预览的 960px 更利于识别较小的纸面轮廓。
+     */
+    fun detectRawCorners(
+        rawFile: File,
+        maxDetectionDimension: Int = 1280,
+    ): DetectionResult? {
         if (!rawFile.isFile) return null
-        val sample = ImageSampling.decodeSampledBitmap(rawFile, 1600) ?: return null
+        val sample = ImageSampling.decodeSampledBitmap(
+            file = rawFile,
+            maxDimension = DETECTION_SAMPLE_DIMENSION,
+            preferLowMemory = false,
+        ) ?: return null
         try {
-            return DocumentDetector.detect(sample, maxWorkingDimension = 800)
+            return DocumentDetector.detect(sample, maxWorkingDimension = maxDetectionDimension)
         } finally {
             sample.recycle()
         }
     }
 
-    /** 低分辨率预览，用于裁剪页快速看滤镜效果。 */
+    /** 用于裁剪页滤镜预览；默认长边 1600px，避免预览压缩过低让用户误判成片清晰度。 */
     fun renderPreview(
         rawFile: File,
         corners: List<NormalizedPoint>,
         filter: FilterType,
-        maxDimension: Int = 900,
+        maxDimension: Int = PREVIEW_LONG_EDGE,
     ): PagePreviewResult? {
         if (!DocumentGeometry.isValidQuad(corners)) return null
         val startNs = System.nanoTime()
@@ -254,38 +273,47 @@ object PageProcessor {
     }
 
     /**
-     * 增亮增强：LAB 亮度通道做背景光照估计并去除阴影 -> CLAHE 局部对比度 -> 轻微 USM 锐化。
-     * 仅调整 L 通道，保留 A/B 色度，避免文档底色偏色。
+     * 增亮增强（阶段 2.5 重做）：
+     * 1. 小图估计纸面光照背景（闭运算 + 高斯），带最大增益限制的除法归一化去阴影；
+     * 2. 只对 LAB 的 L 通道做分位点色阶：纸面高分位推到纯白，文字黑场温和压深；
+     * 3. 轻度保边 bilateral 去噪，再对 L 做克制的 USM 锐化；
+     * A/B 色度通道保持不变，彩色印章与彩字不会被二值化。
+     * 不再使用容易放大白纸底噪的强 CLAHE。
      */
     private fun applyEnhance(sourceBgr: Mat): Mat {
         val lab = Mat()
         val l = Mat()
         val a = Mat()
         val b = Mat()
-        val background = Mat()
-        val normalizedL = Mat()
-        val claheL = Mat()
-        val merged = Mat()
+        var normalizedL: Mat? = null
+        var leveledL: Mat? = null
+        var denoisedL: Mat? = null
+        var blurL: Mat? = null
+        val sharpL = Mat()
+        val mergedLab = Mat()
         val output = Mat()
-        val blurred = Mat()
         var success = false
         try {
             Imgproc.cvtColor(sourceBgr, lab, Imgproc.COLOR_BGR2Lab)
             Core.split(lab, listOf(l, a, b))
             lab.release()
 
-            estimateBackground(l, background)
-            Core.divide(l, background, normalizedL, 255.0)
+            val normalized = normalizeLuminanceWithProtection(l)
+            normalizedL = normalized
+            val leveled = applyPercentileLevels(normalized)
+            leveledL = leveled
+            val denoised = Mat()
+            denoisedL = denoised
+            // 轻度保边去噪：d=7、色差阈值 22，抑制归一化后残留纸面噪点；只作用于 L。
+            Imgproc.bilateralFilter(leveled, denoised, 7, 22.0, 4.0)
+            val blur = Mat()
+            blurL = blur
+            Imgproc.GaussianBlur(denoised, blur, Size(0.0, 0.0), 0.9)
+            // 克制的亮度 USM：1.28 * L - 0.28 * blur(L)，不放大色度噪声。
+            Core.addWeighted(denoised, 1.28, blur, -0.28, 0.0, sharpL)
 
-            val clahe = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
-            clahe.apply(normalizedL, claheL)
-
-            Core.merge(listOf(claheL, a, b), merged)
-            Imgproc.cvtColor(merged, output, Imgproc.COLOR_Lab2BGR)
-
-            // 轻微 USM：1.25 * 原图 - 0.25 * 高斯模糊，避免细笔画出现白边。
-            Imgproc.GaussianBlur(output, blurred, Size(0.0, 0.0), 1.0)
-            Core.addWeighted(output, 1.25, blurred, -0.25, 0.0, output)
+            Core.merge(listOf(sharpL, a, b), mergedLab)
+            Imgproc.cvtColor(mergedLab, output, Imgproc.COLOR_Lab2BGR)
             success = true
             return output
         } finally {
@@ -294,42 +322,54 @@ object PageProcessor {
             l.release()
             a.release()
             b.release()
-            background.release()
-            normalizedL.release()
-            claheL.release()
-            merged.release()
-            blurred.release()
+            normalizedL?.release()
+            leveledL?.release()
+            denoisedL?.release()
+            blurL?.release()
+            sharpL.release()
+            mergedLab.release()
         }
     }
 
     /**
-     * 黑白文档：先估计并除以背景光照去除阴影，再做温和的高斯自适应阈值。
-     * 阈值窗口较大且不做腐蚀，避免大面积噪点与细笔画断裂。
+     * 黑白文档（阶段 2.5 重做）：
+     * 去阴影归一化 + 分位色阶 → 轻量 bilateral + 3×3 高斯平滑 → 大窗口自适应阈值。
+     * 阈值块大小按短边约 1/20～1/15 计算并钳制到 25～75（奇数），C=16，
+     * 避免白底黑点和细笔画断裂。
      */
     private fun applyBlackWhite(sourceBgr: Mat): Mat {
         val gray = Mat()
-        val background = Mat()
-        val normalized = Mat()
-        val blurred = Mat()
+        var normalized: Mat? = null
+        var leveled: Mat? = null
+        val smoothed = Mat()
         val binary = Mat()
         val output = Mat()
         var success = false
         try {
             Imgproc.cvtColor(sourceBgr, gray, Imgproc.COLOR_BGR2GRAY)
-            estimateBackground(gray, background)
-            Core.divide(gray, background, normalized, 255.0)
-            Imgproc.GaussianBlur(normalized, blurred, Size(3.0, 3.0), 0.0)
+            val norm = normalizeLuminanceWithProtection(gray)
+            normalized = norm
+            val level = applyPercentileLevels(norm)
+            leveled = level
 
-            val minSide = min(blurred.cols(), blurred.rows())
-            val blockSize = (min(41, max(3, (minSide / 20) or 1)) or 1)
+            // 先做一次轻量保边去噪，再 3×3 高斯平滑，尽量消除纸面残留孤立噪点。
+            val denoised = Mat()
+            try {
+                Imgproc.bilateralFilter(level, denoised, 5, 20.0, 3.0)
+                Imgproc.GaussianBlur(denoised, smoothed, Size(3.0, 3.0), 0.0)
+            } finally {
+                denoised.release()
+            }
+            val minSide = min(smoothed.cols(), smoothed.rows())
+            val blockSize = adaptiveBlockSize(minSide)
             Imgproc.adaptiveThreshold(
-                blurred,
+                smoothed,
                 binary,
                 255.0,
                 Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
                 Imgproc.THRESH_BINARY,
                 blockSize,
-                12.0,
+                16.0,
             )
             Imgproc.cvtColor(binary, output, Imgproc.COLOR_GRAY2BGR)
             success = true
@@ -337,11 +377,113 @@ object PageProcessor {
         } finally {
             if (!success) output.release()
             gray.release()
-            background.release()
-            normalized.release()
-            blurred.release()
+            normalized?.release()
+            leveled?.release()
+            smoothed.release()
             binary.release()
         }
+    }
+
+    /**
+     * 背景光照估计 + 除法归一化。分母设置下限：
+     * 最大增益 = NORMALIZE_TARGET / 分母下限，钳制在 MAX_SHADOW_GAIN 以内，
+     * 避免深阴影处噪声被无限放大，之后再靠色阶把纸面推白。
+     */
+    private fun normalizeLuminanceWithProtection(luminance: Mat): Mat {
+        val background = Mat()
+        val normalized = Mat()
+        try {
+            estimateBackground(luminance, background)
+            val minDenominator = NORMALIZE_TARGET / MAX_SHADOW_GAIN
+            Core.max(background, Scalar(minDenominator), background)
+            Core.divide(luminance, background, normalized, NORMALIZE_TARGET)
+            return normalized
+        } catch (t: Throwable) {
+            normalized.release()
+            throw t
+        } finally {
+            background.release()
+        }
+    }
+
+    /** 只对亮度做分位点 Levels，避免直接拉高全图对比度。 */
+    private fun applyPercentileLevels(source: Mat): Mat {
+        val (lowPercentile, highPercentile) = computePercentileLevels(source)
+        val black = minOf(lowPercentile.toDouble(), 80.0)
+        val white = maxOf(highPercentile.toDouble(), black + 50.0).coerceAtMost(252.0)
+        val scale = 255.0 / (white - black).coerceAtLeast(1.0)
+        val shifted = Mat()
+        val mapped = Mat()
+        try {
+            Core.subtract(source, Scalar(black), shifted)
+            Core.multiply(shifted, Scalar(scale), mapped)
+            return mapped
+        } catch (t: Throwable) {
+            mapped.release()
+            throw t
+        } finally {
+            shifted.release()
+        }
+    }
+
+    private fun computePercentileLevels(luminance: Mat): Pair<Int, Int> {
+        val maxSampleSide = 512
+        val longest = max(luminance.cols(), luminance.rows()).coerceAtLeast(1)
+        val scale = min(1.0, maxSampleSide.toDouble() / longest.toDouble())
+        val sampleWidth = (luminance.cols() * scale).roundToInt().coerceAtLeast(1)
+        val sampleHeight = (luminance.rows() * scale).roundToInt().coerceAtLeast(1)
+        val sample = Mat()
+        try {
+            if (scale < 1.0) {
+                Imgproc.resize(
+                    luminance,
+                    sample,
+                    Size(sampleWidth.toDouble(), sampleHeight.toDouble()),
+                    0.0,
+                    0.0,
+                    Imgproc.INTER_AREA,
+                )
+            } else {
+                luminance.copyTo(sample)
+            }
+            val histogram = IntArray(256)
+            val row = ByteArray(sample.cols())
+            for (r in 0 until sample.rows()) {
+                sample.get(r, 0, row)
+                for (value in row) {
+                    histogram[value.toInt() and 0xFF]++
+                }
+            }
+            val total = sample.rows().toLong() * sample.cols().toLong()
+            if (total <= 0L) return 20 to 245
+            val low = percentileFromHistogram(histogram, total, LEVELS_LOW_PERCENTILE)
+            val high = percentileFromHistogram(histogram, total, LEVELS_HIGH_PERCENTILE)
+            return low to maxOf(high, low + 1)
+        } finally {
+            sample.release()
+        }
+    }
+
+    private fun percentileFromHistogram(histogram: IntArray, total: Long, percentile: Double): Int {
+        val target = (total.toDouble() * percentile).toLong().coerceAtLeast(1L)
+        var cumulative = 0L
+        for (value in 0..255) {
+            cumulative += histogram[value]
+            if (cumulative >= target) return value
+        }
+        return 255
+    }
+
+    /** 黑白阈值窗口：短边约 1/17.5，钳制 25～75，保持奇数且不超过图片短边。 */
+    private fun adaptiveBlockSize(minSide: Int): Int {
+        val desired = (minSide / 17.5).roundToInt().coerceIn(25, 75)
+        val desiredOdd = if (desired % 2 == 0) desired + 1 else desired
+        val maxOdd = when {
+            minSide <= 3 -> 3
+            minSide % 2 == 1 -> minSide
+            else -> minSide - 1
+        }
+        return min(desiredOdd, max(3, maxOdd))
     }
 
     /**

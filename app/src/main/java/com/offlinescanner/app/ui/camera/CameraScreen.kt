@@ -80,6 +80,7 @@ import com.offlinescanner.app.R
 import com.offlinescanner.app.camera.CameraController
 import com.offlinescanner.app.cv.OpenCvRuntime
 import com.offlinescanner.app.cv.PreviewOverlayMapper
+import com.offlinescanner.app.cv.PreviewScaleType
 import com.offlinescanner.app.ui.components.ForceDarkSystemBars
 import java.io.File
 
@@ -268,6 +269,7 @@ private fun CameraContent(
                     frameAspectRatio = frameAspect,
                     viewWidth = size.width,
                     viewHeight = size.height,
+                    scaleType = PreviewScaleType.FIT_CENTER,
                     mirroredHorizontally = lensFacing == CameraSelector.LENS_FACING_FRONT,
                 )
                 if (mapped != null) {

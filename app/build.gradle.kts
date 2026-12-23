@@ -13,8 +13,8 @@ android {
         applicationId = "com.offlinescanner.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0-stage2"
+        versionCode = 3
+        versionName = "0.2.1-stage2.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // 阶段二引入 OpenCV，NDK 只保留 arm64-v8a；AAR 内其他 ABI 的 .so 不进入 APK。

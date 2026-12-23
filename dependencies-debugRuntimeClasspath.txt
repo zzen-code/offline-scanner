@@ -749,5 +749,5 @@ debugRuntimeClasspath - Runtime classpath of '/debug'.
 
 A web-based, searchable dependency report is available by adding the --scan option.
 
-BUILD SUCCESSFUL in 42s
+BUILD SUCCESSFUL in 41s
 1 actionable task: 1 executed

@@ -43,7 +43,8 @@ class CameraController(
     // PreviewView 使用 Activity 的 Context 创建（Compose 的 LocalContext），避免无主题的 Application Context 带来的兼容问题。
     val previewView: PreviewView = PreviewView(context).apply {
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        scaleType = PreviewView.ScaleType.FILL_CENTER
+        // 完整显示 4:3 取景画面，视图比例不一致时留黑边，不再中心裁剪放大。
+        scaleType = PreviewView.ScaleType.FIT_CENTER
     }
 
     private val _edgeState = MutableStateFlow(EdgeOverlayState())
@@ -142,9 +143,16 @@ class CameraController(
                     ),
                 )
 
-                provider.bindToLifecycle(lifecycleOwner, selector, preview, capture, analysis)
+                val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, capture, analysis)
+                // 明确回到 1x 默认视野，避免任何历史/厂商默认变焦导致画面放大。
+                camera.cameraControl.setLinearZoom(0f)
                 imageCapture = capture
                 imageAnalysis = analysis
+                diagnostics.info(
+                    "Camera",
+                    "CameraX 绑定成功：Preview scaleType=FIT_CENTER，linearZoom=0f，" +
+                        "ImageCapture=${capture.resolutionInfo?.resolution ?: "待定"}",
+                )
                 onReady(capture.resolutionInfo?.resolution)
             } catch (t: Throwable) {
                 analysisUseCase?.clearAnalyzer()

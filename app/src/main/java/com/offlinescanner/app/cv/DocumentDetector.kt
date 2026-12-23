@@ -3,53 +3,136 @@ package com.offlinescanner.app.cv
 import android.graphics.Bitmap
 import com.offlinescanner.app.data.NormalizedPoint
 import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+
+enum class DetectionFailure(val label: String) {
+    NO_CONTOUR("无足够大轮廓（<8%）"),
+    AREA_FILTERED("轮廓面积不在 8%～95%"),
+    APPROX_FAILED("顶点数≠4 且无法简化"),
+    GEOMETRY_REJECTED("凸性/退化/方向校验被拒"),
+    ASPECT_REJECTED("长宽比被拒"),
+}
 
 data class DetectionResult(
     val corners: List<NormalizedPoint>?,
     val durationMs: Long,
     val frameWidth: Int,
     val frameHeight: Int,
+    val strategy: String? = null,
+    val failure: DetectionFailure? = null,
+    val failureDetail: String? = null,
+    val largestContourRatio: Float = 0f,
+    val attempts: Int = 0,
 )
 
 /**
- * 文档四边形检测。所有 Mat 都在 finally 中释放，调用方不需要持有任何原生资源。
+ * 文档四边形检测（阶段 2.5 增强召回版本）。
  *
- * 流程：缩小工作图 -> 灰度 -> 高斯模糊 -> Canny 边缘 -> 闭运算/膨胀 -> 轮廓近似；
- * Canny 未找到时回退到自适应阈值，再筛选面积合理、凸且不退化的最大四边形。
+ * 逐条按优先级尝试，命中第一个合理四边形立即返回：
+ *  1. 灰度 + 高斯 + 双边去噪 → 中位数自适应 + 多组 Canny → 闭运算 → 凸包 → 多 epsilon 近似；
+ *  2. LAB L 亮度自适应阈值/ Otsu → 闭运算 → 凸包 → 多 epsilon（>4 点用最小耳面积损失简化）；
+ *  3. HSV S 饱和度 Otsu（低饱和纸面 / 高饱和背景）与灰度梯度幅值通道兜底。
+ *
+ * 每次失败都会记录具体阶段、尝试过的策略与最大轮廓面积占比，供诊断日志定位。
+ * 所有 Mat / MatOfPoint 均在 finally 中释放。
  */
 object DocumentDetector {
 
-    fun detect(bitmap: Bitmap, maxWorkingDimension: Int = 800): DetectionResult {
-        val startNs = System.nanoTime()
-        val corners = detectCorners(bitmap, maxWorkingDimension)
-        return DetectionResult(
-            corners = corners,
-            durationMs = (System.nanoTime() - startNs) / 1_000_000L,
-            frameWidth = bitmap.width,
-            frameHeight = bitmap.height,
-        )
+    const val MIN_AREA_RATIO = 0.08f
+    const val MAX_AREA_RATIO = 0.95f
+    const val MAX_ASPECT_RATIO = 4.0f
+    const val DEFAULT_WORKING_DIMENSION = 960
+    private const val MAX_CONTOURS_TO_INSPECT = 12
+    private const val MAX_FAILURE_DETAIL_LENGTH = 1800
+    private val EPSILONS = doubleArrayOf(0.012, 0.018, 0.025, 0.035, 0.05, 0.07, 0.09)
+
+    private data class GeometryQuad(
+        val corners: List<NormalizedPoint>,
+        val areaRatio: Float,
+        val epsilon: Double,
+        val vertexCount: Int,
+    )
+
+    private data class SuccessQuad(
+        val corners: List<NormalizedPoint>,
+        val areaRatio: Float,
+        val strategy: String,
+        val vertexCount: Int,
+    )
+
+    private data class AttemptResult(
+        val strategy: String,
+        val failure: DetectionFailure,
+        val maxAreaRatio: Float,
+        val note: String?,
+    )
+
+    private class DetectionRun {
+        val failures = mutableListOf<AttemptResult>()
+        var success: SuccessQuad? = null
+        var attempts: Int = 0
+        var maxAreaRatio: Float = 0f
     }
 
-    private fun detectCorners(bitmap: Bitmap, maxWorkingDimension: Int): List<NormalizedPoint>? {
+    private class FailureTracker {
+        var maxAreaRatio: Float = 0f
+            private set
+        private var primary: DetectionFailure? = null
+        private val notes = mutableListOf<String>()
+
+        fun observeContour(areaRatio: Float) {
+            if (areaRatio > maxAreaRatio) maxAreaRatio = areaRatio
+            when {
+                areaRatio < MIN_AREA_RATIO -> record(DetectionFailure.NO_CONTOUR)
+                areaRatio > MAX_AREA_RATIO -> record(DetectionFailure.AREA_FILTERED)
+            }
+        }
+
+        fun record(failure: DetectionFailure, note: String? = null) {
+            if (primary == null || failure.ordinal > primary!!.ordinal) {
+                primary = failure
+            }
+            if (!note.isNullOrBlank() && note !in notes && notes.size < 3) {
+                notes += note
+            }
+        }
+
+        fun primaryFailure(): DetectionFailure = primary ?: DetectionFailure.NO_CONTOUR
+
+        fun noteText(): String = notes.joinToString("；")
+    }
+
+    fun detect(bitmap: Bitmap, maxWorkingDimension: Int = DEFAULT_WORKING_DIMENSION): DetectionResult {
+        val startNs = System.nanoTime()
+        val run = DetectionRun()
+
         val rgba = Mat()
         val working = Mat()
+        var bgr: Mat? = null
+        var smoothGray: Mat? = null
         try {
             Utils.bitmapToMat(bitmap, rgba)
             val longest = max(rgba.cols(), rgba.rows())
-            if (longest > maxWorkingDimension && maxWorkingDimension > 0) {
+            if (maxWorkingDimension > 0 && longest > maxWorkingDimension) {
                 val scale = maxWorkingDimension.toDouble() / longest.toDouble()
                 Imgproc.resize(
                     rgba,
                     working,
-                    Size((rgba.cols() * scale).roundToInt().coerceAtLeast(1).toDouble(), (rgba.rows() * scale).roundToInt().coerceAtLeast(1).toDouble()),
+                    Size(
+                        (rgba.cols() * scale).roundToInt().coerceAtLeast(1).toDouble(),
+                        (rgba.rows() * scale).roundToInt().coerceAtLeast(1).toDouble(),
+                    ),
                     0.0,
                     0.0,
                     Imgproc.INTER_AREA,
@@ -58,111 +141,499 @@ object DocumentDetector {
                 rgba.copyTo(working)
             }
 
-            val gray = Mat()
-            val blurred = Mat()
-            val edges = Mat()
-            val adaptive = Mat()
-            try {
-                Imgproc.cvtColor(working, gray, Imgproc.COLOR_RGBA2GRAY)
-                Imgproc.GaussianBlur(gray, blurred, Size(5.0, 5.0), 0.0)
+            val bgrMat = Mat()
+            bgr = bgrMat
+            Imgproc.cvtColor(working, bgrMat, Imgproc.COLOR_RGBA2BGR)
+            val grayMat = preprocessGray(bgrMat)
+            smoothGray = grayMat
 
-                Imgproc.Canny(blurred, edges, 45.0, 140.0, 3, false)
-                val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
-                try {
-                    Imgproc.morphologyEx(edges, edges, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1)
-                    Imgproc.dilate(edges, edges, kernel, Point(-1.0, -1.0), 1)
-
-                    findLargestQuad(edges, working.cols(), working.rows())?.let { return it }
-
-                    // 低对比度或阴影边界在 Canny 下容易断线，回退到自适应阈值。
-                    Imgproc.adaptiveThreshold(
-                        blurred,
-                        adaptive,
-                        255.0,
-                        Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
-                        Imgproc.THRESH_BINARY,
-                        31,
-                        12.0,
-                    )
-                    Imgproc.morphologyEx(adaptive, adaptive, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1)
-                    findLargestQuad(adaptive, working.cols(), working.rows())?.let { return it }
-
-                    // 更稳的兜底：亮纸面/深色桌面场景下用 Otsu 得到纸面亮区，再闭运算抹掉文字。
-                    Imgproc.threshold(blurred, adaptive, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
-                    Imgproc.morphologyEx(adaptive, adaptive, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), 1)
-                } finally {
-                    kernel.release()
-                }
-                return findLargestQuad(adaptive, working.cols(), working.rows())
-            } finally {
-                gray.release()
-                blurred.release()
-                edges.release()
-                adaptive.release()
-            }
+            tryCanny(grayMat, run)
+            if (run.success == null) tryLuminance(bgrMat, run)
+            if (run.success == null) trySaturation(bgrMat, run)
+            if (run.success == null) tryGradient(grayMat, run)
         } finally {
-            rgba.release()
+            smoothGray?.release()
+            bgr?.release()
             working.release()
+            rgba.release()
+        }
+
+        val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+        val success = run.success
+        if (success != null) {
+            return DetectionResult(
+                corners = success.corners,
+                durationMs = durationMs,
+                frameWidth = bitmap.width,
+                frameHeight = bitmap.height,
+                strategy = success.strategy,
+                failure = null,
+                failureDetail = null,
+                largestContourRatio = max(run.maxAreaRatio, success.areaRatio),
+                attempts = run.attempts,
+            )
+        }
+
+        val primaryFailure = run.failures
+            .map { it.failure }
+            .maxByOrNull { it.ordinal }
+            ?: DetectionFailure.NO_CONTOUR
+        val detail = run.failures.joinToString("；") { item ->
+            val note = item.note?.takeIf { it.isNotBlank() }?.let { "，$it" } ?: ""
+            "${item.strategy} → ${item.failure.label}（最大轮廓 ${(item.maxAreaRatio * 100f).roundToInt()}%$note）"
+        }.take(MAX_FAILURE_DETAIL_LENGTH)
+
+        return DetectionResult(
+            corners = null,
+            durationMs = durationMs,
+            frameWidth = bitmap.width,
+            frameHeight = bitmap.height,
+            strategy = null,
+            failure = primaryFailure,
+            failureDetail = detail.ifBlank { null },
+            largestContourRatio = run.maxAreaRatio,
+            attempts = run.attempts,
+        )
+    }
+
+    private fun preprocessGray(bgr: Mat): Mat {
+        val gray = Mat()
+        val gaussian = Mat()
+        val smooth = Mat()
+        try {
+            Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.GaussianBlur(gray, gaussian, Size(5.0, 5.0), 0.0)
+            Imgproc.bilateralFilter(gaussian, smooth, 5, 45.0, 45.0)
+            return smooth
+        } catch (t: Throwable) {
+            smooth.release()
+            throw t
+        } finally {
+            gray.release()
+            gaussian.release()
         }
     }
 
-    private fun findLargestQuad(mask: Mat, width: Int, height: Int): List<NormalizedPoint>? {
+    private fun tryCanny(gray: Mat, run: DetectionRun) {
+        val median = medianGray(gray)
+        val autoLow = max(10.0, median * 0.5)
+        val autoHigh = min(255.0, max(autoLow + 25.0, median * 1.0))
+        val pairs = linkedSetOf(
+            autoLow to autoHigh,
+            30.0 to 90.0,
+            55.0 to 160.0,
+            20.0 to 60.0,
+        )
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(5.0, 5.0))
+        try {
+            for ((low, high) in pairs) {
+                if (run.success != null) break
+                val edges = Mat()
+                try {
+                    Imgproc.Canny(gray, edges, low, high, 3, true)
+                    val strategy = "canny(${low.roundToInt()}/${high.roundToInt()},median=$median)"
+                    if (tryMask(
+                            mask = edges,
+                            width = gray.cols(),
+                            height = gray.rows(),
+                            kernel = kernel,
+                            closeIterations = 2,
+                            retrievalMode = Imgproc.RETR_LIST,
+                            strategy = strategy,
+                            run = run,
+                        )
+                    ) {
+                        break
+                    }
+                } finally {
+                    edges.release()
+                }
+            }
+        } finally {
+            kernel.release()
+        }
+    }
+
+    private fun tryLuminance(bgr: Mat, run: DetectionRun) {
+        val lab = Mat()
+        val luma = Mat()
+        val smooth = Mat()
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
+        try {
+            Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
+            Core.extractChannel(lab, luma, 0)
+            Imgproc.GaussianBlur(luma, smooth, Size(5.0, 5.0), 0.0)
+
+            val minSide = min(smooth.cols(), smooth.rows())
+            val block = oddBlockSize(minSide, preferred = 51)
+            val adaptive = Mat()
+            try {
+                Imgproc.adaptiveThreshold(
+                    smooth,
+                    adaptive,
+                    255.0,
+                    Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+                    Imgproc.THRESH_BINARY,
+                    block,
+                    8.0,
+                )
+                if (tryMask(
+                        mask = adaptive,
+                        width = smooth.cols(),
+                        height = smooth.rows(),
+                        kernel = kernel,
+                        closeIterations = 1,
+                        retrievalMode = Imgproc.RETR_EXTERNAL,
+                        strategy = "luma-adaptive(block=$block,C=8)",
+                        run = run,
+                    )
+                ) {
+                    return
+                }
+            } finally {
+                adaptive.release()
+            }
+
+            val otsu = Mat()
+            try {
+                Imgproc.threshold(
+                    smooth,
+                    otsu,
+                    0.0,
+                    255.0,
+                    Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU,
+                )
+                tryMask(
+                    mask = otsu,
+                    width = smooth.cols(),
+                    height = smooth.rows(),
+                    kernel = kernel,
+                    closeIterations = 1,
+                    retrievalMode = Imgproc.RETR_EXTERNAL,
+                    strategy = "luma-otsu",
+                    run = run,
+                )
+            } finally {
+                otsu.release()
+            }
+        } finally {
+            kernel.release()
+            smooth.release()
+            luma.release()
+            lab.release()
+        }
+    }
+
+    private fun trySaturation(bgr: Mat, run: DetectionRun) {
+        val hsv = Mat()
+        val sat = Mat()
+        val smooth = Mat()
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
+        try {
+            Imgproc.cvtColor(bgr, hsv, Imgproc.COLOR_BGR2HSV)
+            Core.extractChannel(hsv, sat, 1)
+            Imgproc.GaussianBlur(sat, smooth, Size(5.0, 5.0), 0.0)
+
+            val lowSatPaper = Mat()
+            try {
+                // 白纸饱和度低：Otsu 反向后低饱和区域成为白色前景。
+                Imgproc.threshold(
+                    smooth,
+                    lowSatPaper,
+                    0.0,
+                    255.0,
+                    Imgproc.THRESH_BINARY_INV or Imgproc.THRESH_OTSU,
+                )
+                if (tryMask(
+                        mask = lowSatPaper,
+                        width = smooth.cols(),
+                        height = smooth.rows(),
+                        kernel = kernel,
+                        closeIterations = 1,
+                        retrievalMode = Imgproc.RETR_EXTERNAL,
+                        strategy = "saturation-otsu-inv",
+                        run = run,
+                    )
+                ) {
+                    return
+                }
+            } finally {
+                lowSatPaper.release()
+            }
+
+            val coloredPaper = Mat()
+            try {
+                Imgproc.threshold(
+                    smooth,
+                    coloredPaper,
+                    0.0,
+                    255.0,
+                    Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU,
+                )
+                tryMask(
+                    mask = coloredPaper,
+                    width = smooth.cols(),
+                    height = smooth.rows(),
+                    kernel = kernel,
+                    closeIterations = 1,
+                    retrievalMode = Imgproc.RETR_EXTERNAL,
+                    strategy = "saturation-otsu",
+                    run = run,
+                )
+            } finally {
+                coloredPaper.release()
+            }
+        } finally {
+            kernel.release()
+            smooth.release()
+            sat.release()
+            hsv.release()
+        }
+    }
+
+    private fun tryGradient(gray: Mat, run: DetectionRun) {
+        val gx = Mat()
+        val gy = Mat()
+        val gxAbs = Mat()
+        val gyAbs = Mat()
+        val gradient = Mat()
+        val mask = Mat()
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
+        try {
+            Imgproc.Sobel(gray, gx, CvType.CV_16S, 1, 0, 3)
+            Imgproc.Sobel(gray, gy, CvType.CV_16S, 0, 1, 3)
+            Core.convertScaleAbs(gx, gxAbs)
+            Core.convertScaleAbs(gy, gyAbs)
+            Core.addWeighted(gxAbs, 0.5, gyAbs, 0.5, 0.0, gradient)
+            Imgproc.GaussianBlur(gradient, gradient, Size(3.0, 3.0), 0.0)
+            Imgproc.threshold(
+                gradient,
+                mask,
+                0.0,
+                255.0,
+                Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU,
+            )
+            tryMask(
+                mask = mask,
+                width = gray.cols(),
+                height = gray.rows(),
+                kernel = kernel,
+                closeIterations = 2,
+                retrievalMode = Imgproc.RETR_EXTERNAL,
+                strategy = "gradient-otsu",
+                run = run,
+            )
+        } finally {
+            kernel.release()
+            mask.release()
+            gradient.release()
+            gyAbs.release()
+            gxAbs.release()
+            gy.release()
+            gx.release()
+        }
+    }
+
+    private fun tryMask(
+        mask: Mat,
+        width: Int,
+        height: Int,
+        kernel: Mat,
+        closeIterations: Int,
+        retrievalMode: Int,
+        strategy: String,
+        run: DetectionRun,
+    ): Boolean {
+        val tracker = FailureTracker()
+        Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_CLOSE, kernel, Point(-1.0, -1.0), closeIterations)
+        val quad = findQuadInMask(mask, width, height, tracker, retrievalMode)
+        run.attempts++
+        if (quad != null) {
+            run.maxAreaRatio = max(run.maxAreaRatio, quad.areaRatio)
+            run.success = SuccessQuad(
+                corners = quad.corners,
+                areaRatio = quad.areaRatio,
+                strategy = "$strategy(eps=${quad.epsilon},vertices=${quad.vertexCount})",
+                vertexCount = quad.vertexCount,
+            )
+            return true
+        }
+        run.maxAreaRatio = max(run.maxAreaRatio, tracker.maxAreaRatio)
+        run.failures += AttemptResult(
+            strategy = strategy,
+            failure = tracker.primaryFailure(),
+            maxAreaRatio = tracker.maxAreaRatio,
+            note = tracker.noteText().takeIf { it.isNotBlank() },
+        )
+        return false
+    }
+
+    private fun findQuadInMask(
+        mask: Mat,
+        width: Int,
+        height: Int,
+        tracker: FailureTracker,
+        retrievalMode: Int,
+    ): GeometryQuad? {
         if (width <= 0 || height <= 0) return null
         val frameArea = width.toDouble() * height.toDouble()
         val contours = ArrayList<MatOfPoint>()
         val hierarchy = Mat()
-        var best: List<NormalizedPoint>? = null
-        var bestArea = 0.0
         try {
-            Imgproc.findContours(
-                mask,
-                contours,
-                hierarchy,
-                Imgproc.RETR_EXTERNAL,
-                Imgproc.CHAIN_APPROX_SIMPLE,
-            )
-            for (contour in contours) {
+            Imgproc.findContours(mask, contours, hierarchy, retrievalMode, Imgproc.CHAIN_APPROX_SIMPLE)
+            if (contours.isEmpty()) {
+                tracker.record(DetectionFailure.NO_CONTOUR)
+                return null
+            }
+
+            val sorted = contours.sortedByDescending { Imgproc.contourArea(it) }
+            for ((index, contour) in sorted.withIndex()) {
+                val area = Imgproc.contourArea(contour)
+                val areaRatio = (area / frameArea).toFloat()
+                tracker.observeContour(areaRatio)
+                if (index >= MAX_CONTOURS_TO_INSPECT) continue
+                if (areaRatio < MIN_AREA_RATIO || areaRatio > MAX_AREA_RATIO) continue
+
+                val contourPoints = contour.toArray()
+                if (contourPoints.size < 4) {
+                    tracker.record(DetectionFailure.APPROX_FAILED, "轮廓点数<4")
+                    continue
+                }
+
+                val hullIndices = MatOfInt()
+                var hullCurve: MatOfPoint2f? = null
                 try {
-                    val area = Imgproc.contourArea(contour)
-                    if (area < frameArea * 0.05 || area > frameArea * 0.985) continue
+                    Imgproc.convexHull(contour, hullIndices)
+                    val hullPoints = hullIndices.toArray().toList()
+                        .mapNotNull { index -> contourPoints.getOrNull(index) }
+                    if (hullPoints.size < 4) {
+                        tracker.record(DetectionFailure.APPROX_FAILED, "凸包点数<4")
+                        continue
+                    }
+                    val curve = MatOfPoint2f(*hullPoints.toTypedArray())
+                    hullCurve = curve
+                    val perimeter = Imgproc.arcLength(curve, true)
+                    var lastVertexCount = -1
 
-                    val rect = Imgproc.boundingRect(contour)
-                    val touchesAllBorders = rect.x <= 1 && rect.y <= 1 &&
-                        rect.x + rect.width >= width - 1 && rect.y + rect.height >= height - 1
-                    if (touchesAllBorders) continue
+                    for (epsilon in EPSILONS) {
+                        val approx = MatOfPoint2f()
+                        try {
+                            Imgproc.approxPolyDP(curve, approx, epsilon * perimeter, true)
+                            val vertexCount = approx.total().toInt()
+                            lastVertexCount = vertexCount
+                            if (vertexCount < 4) continue
 
-                    val curve = MatOfPoint2f(*contour.toArray())
-                    val approx = MatOfPoint2f()
-                    try {
-                        val perimeter = Imgproc.arcLength(curve, true)
-                        Imgproc.approxPolyDP(curve, approx, 0.02 * perimeter, true)
-                        if (approx.total() == 4L) {
-                            val points = approx.toArray()
-                            val corners = DocumentGeometry.orderCorners(
-                                points.map { point ->
-                                    NormalizedPoint(
-                                        x = (point.x / width).toFloat(),
-                                        y = (point.y / height).toFloat(),
-                                    )
-                                },
-                            )
-                            if (DocumentGeometry.isValidQuad(corners, minArea = 0.04f) && area > bestArea) {
-                                best = corners
-                                bestArea = area
+                            var normalized: List<NormalizedPoint>? = null
+                            when {
+                                vertexCount == 4 -> {
+                                    normalized = approx.toArray().map { point ->
+                                        NormalizedPoint(
+                                            x = (point.x / width).toFloat(),
+                                            y = (point.y / height).toFloat(),
+                                        )
+                                    }
+                                }
+
+                                vertexCount in 5..12 -> {
+                                    val raw = approx.toArray().map { point ->
+                                        NormalizedPoint(
+                                            x = (point.x / width).toFloat(),
+                                            y = (point.y / height).toFloat(),
+                                        )
+                                    }
+                                    normalized = DocumentGeometry.simplifyPolygonToQuad(raw, minArea = 0f)
+                                    if (normalized == null) {
+                                        tracker.record(
+                                            DetectionFailure.APPROX_FAILED,
+                                            "$vertexCount 顶点无法简化为四边形",
+                                        )
+                                    }
+                                }
+
+                                else -> {
+                                    if (epsilon == EPSILONS.last()) {
+                                        tracker.record(
+                                            DetectionFailure.APPROX_FAILED,
+                                            "顶点数=$vertexCount",
+                                        )
+                                    }
+                                }
                             }
+
+                            if (normalized != null) {
+                                val ordered = DocumentGeometry.orderCorners(normalized)
+                                if (!DocumentGeometry.isValidQuad(ordered, MIN_AREA_RATIO)) {
+                                    tracker.record(
+                                        DetectionFailure.GEOMETRY_REJECTED,
+                                        "四边形几何/面积校验失败(顶点数=$vertexCount)",
+                                    )
+                                    continue
+                                }
+                                if (DocumentGeometry.sharesImageBorderEdge(ordered)) {
+                                    tracker.record(
+                                        DetectionFailure.GEOMETRY_REJECTED,
+                                        "相邻角点共用画面边框(顶点数=$vertexCount)",
+                                    )
+                                    continue
+                                }
+                                if (!DocumentGeometry.isReasonableAspect(ordered, width, height, MAX_ASPECT_RATIO)) {
+                                    tracker.record(
+                                        DetectionFailure.ASPECT_REJECTED,
+                                        "长宽比超过 ${MAX_ASPECT_RATIO}x(顶点数=$vertexCount)",
+                                    )
+                                    continue
+                                }
+                                return GeometryQuad(ordered, areaRatio, epsilon, vertexCount)
+                            }
+                        } finally {
+                            approx.release()
                         }
-                    } finally {
-                        curve.release()
-                        approx.release()
+                    }
+
+                    if (lastVertexCount in 0..3) {
+                        tracker.record(DetectionFailure.APPROX_FAILED, "顶点数=$lastVertexCount")
                     }
                 } finally {
-                    contour.release()
+                    hullCurve?.release()
+                    hullIndices.release()
                 }
             }
         } finally {
             hierarchy.release()
             contours.forEach { contour -> runCatching { contour.release() } }
         }
-        return best
+        return null
+    }
+
+    private fun medianGray(gray: Mat): Int {
+        val histogram = IntArray(256)
+        val cols = gray.cols()
+        val row = ByteArray(cols)
+        for (r in 0 until gray.rows()) {
+            gray.get(r, 0, row)
+            for (value in row) {
+                histogram[value.toInt() and 0xFF]++
+            }
+        }
+        val total = gray.rows().toLong() * cols.toLong()
+        if (total <= 0L) return 128
+        val target = (total / 2L).coerceAtLeast(1L)
+        var cumulative = 0L
+        for (value in 0..255) {
+            cumulative += histogram[value]
+            if (cumulative >= target) return value
+        }
+        return 255
+    }
+
+    private fun oddBlockSize(minSide: Int, preferred: Int): Int {
+        val maxOdd = when {
+            minSide <= 3 -> 3
+            minSide % 2 == 1 -> minSide
+            else -> minSide - 1
+        }
+        val preferredOdd = if (preferred % 2 == 0) preferred + 1 else preferred
+        val chosen = min(preferredOdd, maxOdd).coerceAtLeast(3)
+        return if (chosen % 2 == 0) chosen - 1 else chosen
     }
 }

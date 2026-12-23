@@ -8,13 +8,44 @@ import org.junit.Test
 class PreviewOverlayMapperTest {
 
     @Test
-    fun fillCenterCropsLeftAndRightInPortraitView() {
-        // 正向分析帧为 4:3 竖屏，宽高比 0.75；1080×1920 视图中等比放大到高度后左右各裁掉 180px。
+    fun fitCenterShowsWholePortraitPreviewWithTopBottomLetterbox() {
+        // 正向分析帧为 4:3 竖屏，宽高比 0.75；1080×1920 视图中完整显示为 1080×1440，上下各留 240px 黑边。
         val mapped = PreviewOverlayMapper.mapToView(
             corners = defaultPageCorners(),
             frameAspectRatio = 0.75f,
             viewWidth = 1080f,
             viewHeight = 1920f,
+        )!!
+        assertPoint(mapped[0], 0f, 240f)
+        assertPoint(mapped[1], 1080f, 240f)
+        assertPoint(mapped[2], 1080f, 1680f)
+        assertPoint(mapped[3], 0f, 1680f)
+    }
+
+    @Test
+    fun fitCenterShowsWholeLandscapePreviewWithLeftRightLetterbox() {
+        // 4:3 横屏分析帧在 1920×1080 视图中完整显示为 1440×1080，左右各留 240px。
+        val mapped = PreviewOverlayMapper.mapToView(
+            corners = defaultPageCorners(),
+            frameAspectRatio = 4f / 3f,
+            viewWidth = 1920f,
+            viewHeight = 1080f,
+        )!!
+        assertPoint(mapped[0], 240f, 0f)
+        assertPoint(mapped[1], 1680f, 0f)
+        assertPoint(mapped[2], 1680f, 1080f)
+        assertPoint(mapped[3], 240f, 1080f)
+    }
+
+    @Test
+    fun fillCenterStillSupportsLegacyCenterCropMapping() {
+        // FILL_CENTER 兼容模式：1080×1920 视图中上下裁掉左右各 180px。
+        val mapped = PreviewOverlayMapper.mapToView(
+            corners = defaultPageCorners(),
+            frameAspectRatio = 0.75f,
+            viewWidth = 1080f,
+            viewHeight = 1920f,
+            scaleType = PreviewScaleType.FILL_CENTER,
         )!!
         assertPoint(mapped[0], -180f, 0f)
         assertPoint(mapped[1], 1260f, 0f)
@@ -24,12 +55,12 @@ class PreviewOverlayMapperTest {
 
     @Test
     fun fillCenterCropsTopAndBottomInWideView() {
-        // 4:3 横屏分析帧在 1920×1080 视图中放大到宽度后上下各裁掉 180px。
         val mapped = PreviewOverlayMapper.mapToView(
             corners = defaultPageCorners(),
             frameAspectRatio = 4f / 3f,
             viewWidth = 1920f,
             viewHeight = 1080f,
+            scaleType = PreviewScaleType.FILL_CENTER,
         )!!
         assertPoint(mapped[0], 0f, -180f)
         assertPoint(mapped[1], 1920f, -180f)
@@ -46,10 +77,10 @@ class PreviewOverlayMapperTest {
             viewHeight = 1920f,
             mirroredHorizontally = true,
         )!!
-        assertPoint(mapped[0], 1260f, 0f)
-        assertPoint(mapped[1], -180f, 0f)
-        assertPoint(mapped[2], -180f, 1920f)
-        assertPoint(mapped[3], 1260f, 1920f)
+        assertPoint(mapped[0], 1080f, 240f)
+        assertPoint(mapped[1], 0f, 240f)
+        assertPoint(mapped[2], 0f, 1680f)
+        assertPoint(mapped[3], 1080f, 1680f)
     }
 
     @Test

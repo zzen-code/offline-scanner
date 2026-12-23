@@ -249,7 +249,7 @@ private fun EnvironmentCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "当前保留 $logCount 条日志。此页会把设备信息、OpenCV 初始化结果、原图与成品处理耗时、PDF 导出、最近崩溃堆栈以及最近 40 次实时找边耗时汇总为纯文本，一键复制后直接粘贴反馈即可。",
+                text = "当前保留 $logCount 条日志。此页汇总设备信息、OpenCV 初始化、原图/成品/PDF 处理耗时、最近崩溃堆栈，以及实时找边的策略命中、失败原因统计与最近 40 次耗时，一键复制后直接粘贴反馈即可。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

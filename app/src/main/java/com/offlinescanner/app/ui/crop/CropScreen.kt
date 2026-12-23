@@ -295,7 +295,7 @@ fun CropScreen(
                                 }
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    text = "预览会按最新角点和滤镜自动刷新；保存时从 ${page.width} × ${page.height} px 原图生成全分辨率成品。",
+                                    text = "预览会按最新角点和滤镜自动刷新（长边最高 1600px）；保存时从 ${page.width} × ${page.height} px 原图生成 JPEG 95 成品。",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -355,8 +355,8 @@ private fun FilterSelector(
 
 private fun filterDescription(filter: FilterType): String = when (filter) {
     FilterType.ORIGINAL -> "原图：仅做透视拉平，保留真实颜色与纸面质感"
-    FilterType.ENHANCE -> "增亮增强：估计并去除背景阴影 + CLAHE 局部对比度 + 轻微锐化，保留细笔画"
-    FilterType.BLACK_WHITE -> "黑白文档：先去阴影，再做温和自适应阈值，降低噪点并避免断笔"
+    FilterType.ENHANCE -> "增亮增强：限增益去阴影 + 分位色阶推白纸面 + 保边去噪 + 轻微亮度锐化，保留彩色印章并降低噪点"
+    FilterType.BLACK_WHITE -> "黑白文档：去阴影/色阶后使用大窗口自适应阈值，减少白底黑点与断笔"
 }
 
 @Composable

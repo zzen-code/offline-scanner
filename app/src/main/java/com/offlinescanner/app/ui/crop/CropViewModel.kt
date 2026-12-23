@@ -33,6 +33,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 class CropViewModel(
     private val app: OfflineScannerApp,
@@ -119,19 +120,27 @@ class CropViewModel(
                         diagnostics.error("Crop", "自动找边失败：${page.rawFile}", t)
                         null
                     }
-                    val detected = detection?.corners
-                    if (detected != null) {
-                        corners = detected
+                    val detectedCorners = detection?.corners
+                    if (detection != null && detectedCorners != null) {
+                        corners = detectedCorners
                         autoDetected = true
                         diagnostics.info(
                             "Crop",
-                            "自动找边成功：${page.rawFile}，分析帧 ${detection.frameWidth}×${detection.frameHeight}，" +
-                                "耗时 ${detection.durationMs} ms",
+                            "高清自动找边成功：${page.rawFile}，分析帧 ${detection.frameWidth}×${detection.frameHeight}，" +
+                                "策略=${detection.strategy}，最大轮廓 ${(detection.largestContourRatio * 100f).roundToInt()}%，" +
+                                "耗时 ${detection.durationMs} ms，尝试 ${detection.attempts} 条路径",
                         )
                     } else {
                         corners = defaultPageCorners()
                         autoDetected = false
-                        diagnostics.warn("Crop", "自动找边未找到可靠四边形，使用整页四角：${page.rawFile}")
+                        diagnostics.warn(
+                            "Crop",
+                            "高清自动找边未找到可靠四边形，使用整页四角：${page.rawFile}；" +
+                                "原因=${detection?.failure?.label ?: "检测无结果"}，" +
+                                "最大轮廓=${detection?.let { (it.largestContourRatio * 100f).roundToInt() } ?: 0}%，" +
+                                "耗时=${detection?.durationMs ?: -1} ms；" +
+                                "明细=${detection?.failureDetail ?: "-"}",
+                        )
                     }
                 }
 
@@ -246,7 +255,7 @@ class CropViewModel(
                                     rawFile = rawFile,
                                     corners = corners,
                                     filter = filter,
-                                    maxDimension = 900,
+                                    maxDimension = PageProcessor.PREVIEW_LONG_EDGE,
                                 )
                             } catch (t: Throwable) {
                                 diagnostics.error("Crop", "生成滤镜预览失败：page=$pageId", t)

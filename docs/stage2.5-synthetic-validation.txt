@@ -1,0 +1,18 @@
+== DocumentDetector synthetic validation ==
+dark_desk dim=960: HIT canny(34/69,median=69)(eps=0.012,vertices=4), contour=40.4%, mean_corner_err=0.5px, attempts=1
+dark_desk dim=1280: HIT canny(34/69,median=69)(eps=0.012,vertices=4), contour=40.5%, mean_corner_err=0.0px, attempts=1
+  filter [dark_desk] levelsE=(80.0, 248.0, 122, 248) levelsBW=(80.0, 247.0) block=51
+  blank region: input mean/std/hp=149.0/9.5/2.5 -> enhance=247.4/2.1/1.6; bw black=0.00%
+light_desk dim=960: HIT canny(30/90,median=172)(eps=0.012,vertices=4), contour=40.4%, mean_corner_err=1.2px, attempts=2
+light_desk dim=1280: HIT canny(30/90,median=172)(eps=0.012,vertices=4), contour=40.5%, mean_corner_err=0.8px, attempts=2
+  filter [light_desk] levelsE=(80.0, 247.0, 125, 247) levelsBW=(80.0, 247.0) block=51
+  blank region: input mean/std/hp=183.9/6.4/2.6 -> enhance=249.4/1.7/1.4; bw black=0.00%
+noisy_shadow dim=960: HIT canny(30/59,median=59)(eps=0.012,vertices=4), contour=40.4%, mean_corner_err=0.5px, attempts=1
+noisy_shadow dim=1280: HIT canny(30/59,median=59)(eps=0.012,vertices=4), contour=40.5%, mean_corner_err=0.0px, attempts=1
+  filter [noisy_shadow] levelsE=(80.0, 248.0, 116, 248) levelsBW=(80.0, 248.0) block=51
+  blank region: input mean/std/hp=105.5/13.2/2.5 -> enhance=244.9/3.8/2.8; bw black=0.00%
+== fallback-only validation (Canny disabled) ==
+dark_desk: HIT luma-otsu(eps=0.012,vertices=4), mean_corner_err=0.7px, attempts=2
+light_desk: HIT saturation-otsu-inv(eps=0.012,vertices=4), mean_corner_err=0.8px, attempts=3
+noisy_shadow: HIT luma-otsu(eps=0.012,vertices=4), mean_corner_err=1.0px, attempts=2
+outputs: /tmp/stage25-validation

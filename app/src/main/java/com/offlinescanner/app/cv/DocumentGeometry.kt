@@ -65,6 +65,27 @@ object DocumentGeometry {
     fun distance(a: PixelPoint, b: PixelPoint): Double =
         hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble())
 
+    /**
+     * 检测候选兜底过滤：相邻两个角点同时贴住同一条画面边缘时，通常是亮桌面与纸张
+     * 被错误连通后借用画框形成的伪四边形（真实纸角不应由两条画框边拼出）。
+     * 贴边纸张交给手动裁剪兜底，避免自动叠出错误大框。
+     */
+    fun sharesImageBorderEdge(
+        corners: List<NormalizedPoint>,
+        margin: Float = 0.015f,
+    ): Boolean {
+        if (corners.size != 4 || margin < 0f) return false
+        for (i in 0 until 4) {
+            val a = corners[i]
+            val b = corners[(i + 1) % 4]
+            if (a.x <= margin && b.x <= margin) return true
+            if (a.x >= 1f - margin && b.x >= 1f - margin) return true
+            if (a.y <= margin && b.y <= margin) return true
+            if (a.y >= 1f - margin && b.y >= 1f - margin) return true
+        }
+        return false
+    }
+
     /** 归一化四边形的鞋带面积，范围 0.0～1.0。 */
     fun quadArea(corners: List<NormalizedPoint>): Float {
         if (corners.size != 4) return 0f
@@ -162,5 +183,71 @@ object DocumentGeometry {
             width = (width * scale).roundToInt().coerceAtLeast(1),
             height = (height * scale).roundToInt().coerceAtLeast(1),
         )
+    }
+
+    /**
+     * 以计算出的目标宽高返回宽高比；用于找边时过滤过于细长的异常四边形。
+     * maxLongEdge 取一个足够大的值，避免尺寸上限改变比例。
+     */
+    fun aspectRatio(
+        corners: List<NormalizedPoint>,
+        sourceWidth: Int,
+        sourceHeight: Int,
+    ): Float? {
+        val size = targetSize(
+            corners = corners,
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            maxLongEdge = Int.MAX_VALUE / 2,
+        ) ?: return null
+        if (size.height <= 0) return null
+        return size.width.toFloat() / size.height.toFloat()
+    }
+
+    fun isReasonableAspect(
+        corners: List<NormalizedPoint>,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        maxRatio: Float = 4f,
+    ): Boolean {
+        val ratio = aspectRatio(corners, sourceWidth, sourceHeight) ?: return false
+        val longer = max(ratio, 1f / ratio)
+        return longer.isFinite() && longer <= maxRatio + 1e-4f
+    }
+
+    /**
+     * 轮廓凸包顶点略多于 4 个（例如 5～12 个）时，迭代删除“耳三角形面积最小”的顶点，
+     * 以最小面积损失近似成 4 个顶点；最后按固定顺序重排并做完整合法性校验。
+     * 顶点过少、退化或结果无法形成有效四边形时返回 null。
+     */
+    fun simplifyPolygonToQuad(
+        polygon: List<NormalizedPoint>,
+        minArea: Float = DEFAULT_MIN_AREA,
+    ): List<NormalizedPoint>? {
+        if (polygon.size < 4) return null
+        if (polygon.any { !it.x.isFinite() || !it.y.isFinite() }) return null
+        val working = polygon.toMutableList()
+        while (working.size > 4) {
+            var removeIndex = 0
+            var smallestEar = Float.MAX_VALUE
+            for (i in working.indices) {
+                val previous = working[(i - 1 + working.size) % working.size]
+                val current = working[i]
+                val next = working[(i + 1) % working.size]
+                val earArea = triangleArea(previous, current, next)
+                if (earArea < smallestEar) {
+                    smallestEar = earArea
+                    removeIndex = i
+                }
+            }
+            working.removeAt(removeIndex)
+        }
+        val ordered = orderCorners(working)
+        return if (isValidQuad(ordered, minArea)) ordered else null
+    }
+
+    private fun triangleArea(a: NormalizedPoint, b: NormalizedPoint, c: NormalizedPoint): Float {
+        val cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        return abs(cross) / 2f
     }
 }

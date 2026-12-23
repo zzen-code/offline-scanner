@@ -159,4 +159,101 @@ class DocumentGeometryTest {
         assertNull(DocumentGeometry.targetSize(emptyList(), 1000, 1000))
         assertNotNull(DocumentGeometry.orderCorners(valid))
     }
+
+    @Test
+    fun polygonSimplificationRemovesMinorHullVerticesToFour() {
+        // 矩形上边多出一个共线/近共线顶点，最小耳面积应优先被删除。
+        val pentagon = listOf(
+            NormalizedPoint(0.1f, 0.1f),
+            NormalizedPoint(0.52f, 0.103f),
+            NormalizedPoint(0.9f, 0.1f),
+            NormalizedPoint(0.9f, 0.9f),
+            NormalizedPoint(0.1f, 0.9f),
+        )
+        val simplified = DocumentGeometry.simplifyPolygonToQuad(pentagon)!!
+        assertEquals(4, simplified.size)
+        assertEquals(defaultPageCornersLike(0.1f, 0.1f, 0.9f, 0.9f), simplified)
+
+        // 六边形：两侧各一个很小凸起，应恢复为 0.1～0.9 的主四边形。
+        val hexagon = listOf(
+            NormalizedPoint(0.1f, 0.1f),
+            NormalizedPoint(0.5f, 0.105f),
+            NormalizedPoint(0.9f, 0.1f),
+            NormalizedPoint(0.905f, 0.5f),
+            NormalizedPoint(0.9f, 0.9f),
+            NormalizedPoint(0.1f, 0.9f),
+        )
+        val simplifiedHexagon = DocumentGeometry.simplifyPolygonToQuad(hexagon)!!
+        assertEquals(defaultPageCornersLike(0.1f, 0.1f, 0.9f, 0.9f), simplifiedHexagon)
+
+        assertNull(DocumentGeometry.simplifyPolygonToQuad(pentagon.take(3)))
+        assertNull(
+            DocumentGeometry.simplifyPolygonToQuad(
+                listOf(
+                    NormalizedPoint(0.1f, 0.1f),
+                    NormalizedPoint(0.9f, 0.1f),
+                    NormalizedPoint(0.9f, 0.1f),
+                    NormalizedPoint(0.1f, 0.9f),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun aspectRatioRejectsOverlyElongatedOrDegenerateQuad() {
+        assertTrue(DocumentGeometry.isReasonableAspect(defaultPageCorners(), 3000, 4000))
+
+        // 很窄的长条：长度约为宽度的 6.7 倍，超过 4 倍阈值。
+        val narrowStrip = listOf(
+            NormalizedPoint(0.45f, 0.05f),
+            NormalizedPoint(0.55f, 0.05f),
+            NormalizedPoint(0.55f, 0.95f),
+            NormalizedPoint(0.45f, 0.95f),
+        )
+        assertFalse(DocumentGeometry.isReasonableAspect(narrowStrip, 3000, 4000))
+        assertFalse(DocumentGeometry.isReasonableAspect(narrowStrip, 3000, 4000, maxRatio = 4f))
+
+        // 横向票据/PPT 比例可以正常通过。
+        val wide = listOf(
+            NormalizedPoint(0.05f, 0.3f),
+            NormalizedPoint(0.95f, 0.3f),
+            NormalizedPoint(0.95f, 0.7f),
+            NormalizedPoint(0.05f, 0.7f),
+        )
+        assertTrue(DocumentGeometry.isReasonableAspect(wide, 3000, 4000, maxRatio = 4f))
+        assertNull(DocumentGeometry.aspectRatio(narrowStrip.take(3), 3000, 4000))
+    }
+
+    @Test
+    fun borderEdgeSharingQuadIsRejected() {
+        // 亮桌面与纸张误连通时，Otsu 外轮廓可能借用右侧画框形成伪四边形。
+        val borrowedFrameEdge = listOf(
+            NormalizedPoint(0.3f, 0.08f),
+            NormalizedPoint(1f, 0f),
+            NormalizedPoint(1f, 1f),
+            NormalizedPoint(0.27f, 0.8f),
+        )
+        assertTrue(DocumentGeometry.sharesImageBorderEdge(borrowedFrameEdge))
+
+        val inset = listOf(
+            NormalizedPoint(0.1f, 0.1f),
+            NormalizedPoint(0.9f, 0.1f),
+            NormalizedPoint(0.9f, 0.9f),
+            NormalizedPoint(0.1f, 0.9f),
+        )
+        assertFalse(DocumentGeometry.sharesImageBorderEdge(inset))
+        assertFalse(DocumentGeometry.sharesImageBorderEdge(inset.take(3)))
+    }
+
+    private fun defaultPageCornersLike(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+    ): List<NormalizedPoint> = listOf(
+        NormalizedPoint(left, top),
+        NormalizedPoint(right, top),
+        NormalizedPoint(right, bottom),
+        NormalizedPoint(left, bottom),
+    )
 }

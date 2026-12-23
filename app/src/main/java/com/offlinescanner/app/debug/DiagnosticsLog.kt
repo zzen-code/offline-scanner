@@ -57,6 +57,7 @@ class DiagnosticsLog(private val file: File) {
     private val detectionSamplesMs = ArrayDeque<Long>()
     private var detectionTotal = 0L
     private var detectionFailures = 0L
+    private var edgeDetectionSummary = "（尚无实时找边记录）"
 
     init {
         loadFromDisk()
@@ -88,12 +89,22 @@ class DiagnosticsLog(private val file: File) {
         detectionSamplesMs.addLast(durationMs.coerceAtLeast(0L))
     }
 
+    /**
+     * 更新最近一次相机会话的找边统计（策略命中次数、失败原因计数、最大轮廓面积占比）。
+     * 每帧调用，仅保存在内存中，不逐帧写盘；复制诊断报告时一并输出。
+     */
+    @Synchronized
+    fun updateEdgeDetectionSummary(summary: String) {
+        edgeDetectionSummary = summary.take(MAX_DETECTION_SUMMARY_LENGTH)
+    }
+
     @Synchronized
     fun clear() {
         _entries.value = emptyList()
         detectionSamplesMs.clear()
         detectionTotal = 0L
         detectionFailures = 0L
+        edgeDetectionSummary = "（尚无实时找边记录）"
         persist(emptyList())
     }
 
@@ -125,6 +136,9 @@ class DiagnosticsLog(private val file: File) {
             } else {
                 appendLine(detectionSamplesMs.joinToString(", "))
             }
+            appendLine()
+            appendLine("---- 实时找边策略/失败原因统计（最近一次相机会话）----")
+            appendLine(edgeDetectionSummary)
         }
     }
 
@@ -212,6 +226,7 @@ class DiagnosticsLog(private val file: File) {
     companion object {
         const val MAX_ENTRIES = 200
         const val MAX_DETECTION_SAMPLES = 40
+        private const val MAX_DETECTION_SUMMARY_LENGTH = 1200
         private const val MAX_TAG_LENGTH = 40
         private const val MAX_MESSAGE_LENGTH = 4_000
         private const val MAX_STACK_LENGTH = 20_000
