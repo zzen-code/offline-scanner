@@ -1,0 +1,68 @@
+Stage 3 local validation record (VPS build host, 2026-12-23)
+================================================================
+
+NOTE
+- These checks are independent Python/Java validation on the build host.
+- They are NOT a substitute for Android JNI/real-device testing.
+- Runtime timings below are VPS host timings, not phone timings.
+
+1. Real model files and SHA-256
+-------------------------------
+d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9  ch_PP-OCRv4_det_mobile.onnx (4,745,517 B)
+48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b  ch_PP-OCRv4_rec_mobile.onnx (10,857,958 B)
+a1c84d9bdb9ab29043c58896224d32941783eb821629618416dcb08f12886492  ppocr_keys_v1.txt (26,250 B)
+309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8  u2netp.onnx (4,574,861 B; MD5 8e83ca70e441ab06c318d82300c84806)
+97320619b0f1ce4a7cda74cf064a0ce44ef3091287bc42755597e177cccf94c2  DroidSansFallbackFull.ttf (4,529,044 B)
+- PP-OCR SHA-256 values match RapidOCR v3.10.0 model registry.
+- u2netp MD5 matches rembg's pinned checksum.
+- font Git blob SHA-1 a9df00585a4e44cf91238b7b31385e7e36e1dea7 matches AOSP android-4.4.4_r1 tree.
+
+2. PP-OCRv4 pipeline mirror (Python ONNX Runtime + OpenCV)
+----------------------------------------------------------
+The Python script mirrors OcrEngine.kt parameters:
+det max side 1600 / min side 736, mean/std 0.5, threshold 0.3, box_thresh 0.5,
+2x2 dilation, unclip 1.6, rec height 48 / width 320..1280, CTC blank 0.
+Test image: synthetic 1240x1754 Chinese/English page drawn with the bundled font.
+
+== PP-OCRv4 custom pipeline (sample 1240x1754) ==
+detected_boxes=8 recognized_lines=8 det_ms=2716 rec_ms=3300
+  0.992 [0.100,0.077,0.443,0.105] 离线扫描测试文档
+  0.999 [0.099,0.142,0.565,0.165] 第一行：中文识别测试2026-12-23
+  0.999 [0.099,0.188,0.636,0.210] 第二行：发票金额128.50元，数量3件
+  0.999 [0.098,0.233,0.842,0.256] 第三行：联系电话13800001234，地址：江苏省南京市
+  0.991 [0.100,0.280,0.609,0.304] Mixed English: Offline OCR Test 100%
+  0.999 [0.099,0.325,0.605,0.347] 第四行：北京市朝阳区建国路88号院
+  0.997 [0.099,0.370,0.679,0.392] 第五行：合计人民币壹仟贰佰捌拾元伍角整
+  0.999 [0.099,0.437,0.595,0.455] 备注：本页用于离线中文OCR与可搜索PDF验证。
+contains_title=True
+contains_mixed=True
+(PP-OCRv4 may omit a space between Chinese and adjacent digits/English; this is model
+ output, not a drawing artifact. Real Chinese text search remains valid for the emitted text.)
+
+3. U2-Netp AI edge validation on stage 2.5 synthetic desk scenes
+----------------------------------------------------------------
+Input 320x320 RGB, ImageNet normalization, mask threshold 0.5, work side 960,
+9x9 close + 5x5 open, convex hull + epsilon 0.01..0.1.
+== U2-Netp AI edge segmentation ==
+dark_desk: HIT ai-u2netp, area=0.401, mean_corner_err=1.9px, inference_ms=863
+light_desk: HIT ai-u2netp, area=0.399, mean_corner_err=2.6px, inference_ms=993
+noisy_shadow: HIT ai-u2netp, area=0.401, mean_corner_err=2.2px, inference_ms=718
+This only verifies the model + post-processing; real camera framing/latency must be
+checked on the target phone.
+
+4. PDFBox invisible-text / font subset validation
+--------------------------------------------------
+Desktop PDFBox 2.0.27, same font and PDFBox core APIs used by PDFBox-Android.
+Validation source: tools/stage3_pdf_font_check/Stage3PdfFontCheck.java.
+Output:
+invisible_tr_count=1 last_tr=3
+contains_first_line=true
+contains_chinese_mixed=true
+contains_english=true
+type0=true
+to_unicode=true
+font_subset_prefix=true
+pdf_bytes=51896
+Additionally, the generated PDF's content stream contained the `Tr` operator with
+operand `3`, and the embedded font dictionary used `/Subtype /Type0`,
+`/ToUnicode` and a six-letter subset prefix before `DroidSansFallback`.

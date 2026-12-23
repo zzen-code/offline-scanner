@@ -7,6 +7,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.offlinescanner.app.cv.DetectionResult
 import com.offlinescanner.app.cv.DocumentDetector
+import com.offlinescanner.app.cv.EdgeSegmenter
 import com.offlinescanner.app.cv.OpenCvRuntime
 import com.offlinescanner.app.debug.DiagnosticsLog
 import java.util.concurrent.atomic.AtomicBoolean
@@ -24,6 +25,7 @@ import kotlin.math.roundToInt
 class DocumentFrameAnalyzer(
     private val diagnostics: DiagnosticsLog,
     private val throttleMs: Long = 160L,
+    private val segmenter: EdgeSegmenter? = null,
     private val onResult: (DetectionResult, Float) -> Unit,
 ) : ImageAnalysis.Analyzer {
 
@@ -36,6 +38,10 @@ class DocumentFrameAnalyzer(
     private var successfulDetections = 0
     private var maxContourRatioSeen = 0f
     private var lastContourRatio = 0f
+    private var aiAttempts = 0
+    private var aiHits = 0
+    private var aiFallbacks = 0
+    private var aiTotalDurationMs = 0L
     private val strategyHits = LinkedHashMap<String, Int>()
     private val failureCounts = LinkedHashMap<String, Int>()
 
@@ -58,7 +64,11 @@ class DocumentFrameAnalyzer(
             rawBitmap = image.toBitmap()
             uprightBitmap = rotateToUpright(rawBitmap, rotationDegrees)
 
-            val result = DocumentDetector.detect(uprightBitmap, maxWorkingDimension = 960)
+            val result = DocumentDetector.detect(
+                bitmap = uprightBitmap,
+                maxWorkingDimension = 960,
+                segmenter = segmenter,
+            )
             val found = result.corners != null
             totalDetections++
             if (found) {
@@ -71,6 +81,15 @@ class DocumentFrameAnalyzer(
             }
             maxContourRatioSeen = max(maxContourRatioSeen, result.largestContourRatio)
             lastContourRatio = result.largestContourRatio
+            if (result.aiAttempted) {
+                aiAttempts++
+                aiTotalDurationMs += result.aiDurationMs
+                if (result.strategy?.startsWith("ai-") == true) {
+                    aiHits++
+                } else {
+                    aiFallbacks++
+                }
+            }
 
             diagnostics.recordDetectionSample(result.durationMs, found)
             val summary = buildSummary()
@@ -134,6 +153,12 @@ class DocumentFrameAnalyzer(
         }
         append("；本轮最大轮廓面积占比 ${(maxContourRatioSeen * 100f).roundToInt()}%")
         append("，最近一次 ${(lastContourRatio * 100f).roundToInt()}%")
+        if (aiAttempts > 0) {
+            val avgAiMs = aiTotalDurationMs / aiAttempts
+            append("；AI 找边尝试 $aiAttempts 次：命中 $aiHits，OpenCV 兜底 $aiFallbacks，平均推理 $avgAiMs ms")
+        } else {
+            append("；AI 找边未启用（仅阶段 2.5 OpenCV 多策略）")
+        }
     }
 
     private fun rotateToUpright(source: Bitmap, rotationDegrees: Int): Bitmap {

@@ -62,6 +62,7 @@ object PageProcessor {
     fun detectRawCorners(
         rawFile: File,
         maxDetectionDimension: Int = 1280,
+        segmenter: EdgeSegmenter? = null,
     ): DetectionResult? {
         if (!rawFile.isFile) return null
         val sample = ImageSampling.decodeSampledBitmap(
@@ -70,7 +71,7 @@ object PageProcessor {
             preferLowMemory = false,
         ) ?: return null
         try {
-            return DocumentDetector.detect(sample, maxWorkingDimension = maxDetectionDimension)
+            return DocumentDetector.detect(sample, maxWorkingDimension = maxDetectionDimension, segmenter = segmenter)
         } finally {
             sample.recycle()
         }

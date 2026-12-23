@@ -15,6 +15,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import com.offlinescanner.app.cv.EdgeSegmenter
 import com.offlinescanner.app.debug.DiagnosticsLog
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +33,7 @@ import java.util.concurrent.Executors
 class CameraController(
     context: Context,
     private val diagnostics: DiagnosticsLog,
+    private val segmenter: EdgeSegmenter? = null,
 ) {
 
     private val appContext = context.applicationContext
@@ -128,6 +130,7 @@ class CameraController(
                     analysisExecutor,
                     DocumentFrameAnalyzer(
                         diagnostics = diagnostics,
+                        segmenter = segmenter,
                         onResult = { result, aspectRatio ->
                             mainExecutor.execute {
                                 if (bindGeneration == generation) {

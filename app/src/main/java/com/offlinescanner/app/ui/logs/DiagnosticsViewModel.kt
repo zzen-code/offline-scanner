@@ -9,6 +9,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.offlinescanner.app.BuildConfig
 import com.offlinescanner.app.OfflineScannerApp
 import com.offlinescanner.app.cv.OpenCvRuntime
+import com.offlinescanner.app.inference.OnnxRuntimeRuntime
 
 data class DiagnosticEnvironment(
     val appVersion: String,
@@ -17,6 +18,8 @@ data class DiagnosticEnvironment(
     val abi: String,
     val openCvStatus: String,
     val openCvReady: Boolean,
+    val onnxRuntimeStatus: String,
+    val onnxRuntimeReady: Boolean,
     val crashHandlerEnabled: Boolean,
 ) {
     fun asHeader(): String = buildString {
@@ -25,6 +28,7 @@ data class DiagnosticEnvironment(
         appendLine("设备型号：$device")
         appendLine("支持 ABI：$abi")
         appendLine("OpenCV 初始化状态：$openCvStatus")
+        appendLine("ONNX Runtime 初始化状态：$onnxRuntimeStatus")
         appendLine("全局异常捕获：${if (crashHandlerEnabled) "已启用" else "未启用"}")
         appendLine("网络权限：未声明 INTERNET，应用无联网能力")
     }
@@ -35,6 +39,7 @@ class DiagnosticsViewModel(private val app: OfflineScannerApp) : ViewModel() {
     val entries = app.diagnostics.entries
 
     private val openCv = OpenCvRuntime.result
+    private val onnxRuntime = OnnxRuntimeRuntime.current()
 
     val environment = DiagnosticEnvironment(
         appVersion = "离线扫描 v${BuildConfig.VERSION_NAME}",
@@ -47,6 +52,14 @@ class DiagnosticsViewModel(private val app: OfflineScannerApp) : ViewModel() {
             else -> "初始化失败：${openCv.error ?: "未知错误"} · ${openCv.durationMs} ms"
         },
         openCvReady = openCv?.success == true,
+        onnxRuntimeStatus = when {
+            onnxRuntime == null -> "尚未初始化"
+            onnxRuntime.success ->
+                "已初始化 · v${onnxRuntime.version} · ${onnxRuntime.durationMs} ms"
+
+            else -> "初始化失败：${onnxRuntime.error ?: "未知错误"} · ${onnxRuntime.durationMs} ms"
+        },
+        onnxRuntimeReady = onnxRuntime?.success == true,
         crashHandlerEnabled = true,
     )
 

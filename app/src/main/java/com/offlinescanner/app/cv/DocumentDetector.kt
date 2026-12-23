@@ -34,6 +34,10 @@ data class DetectionResult(
     val failureDetail: String? = null,
     val largestContourRatio: Float = 0f,
     val attempts: Int = 0,
+    /** 本帧是否尝试过 AI 找边（无论 AI 是否命中）。 */
+    val aiAttempted: Boolean = false,
+    /** AI 找边推理耗时，供诊断统计平均耗时。 */
+    val aiDurationMs: Long = 0L,
 )
 
 /**
@@ -113,9 +117,70 @@ object DocumentDetector {
         fun noteText(): String = notes.joinToString("；")
     }
 
-    fun detect(bitmap: Bitmap, maxWorkingDimension: Int = DEFAULT_WORKING_DIMENSION): DetectionResult {
+    fun detect(
+        bitmap: Bitmap,
+        maxWorkingDimension: Int = DEFAULT_WORKING_DIMENSION,
+        segmenter: EdgeSegmenter? = null,
+    ): DetectionResult {
         val startNs = System.nanoTime()
         val run = DetectionRun()
+        var aiAttempted = false
+        var aiDurationMs = 0L
+        var aiNote: String? = null
+
+        // 阶段三：AI 显著性分割优先，产出可靠的纸张四边形时直接返回；
+        // 没模型、模型异常或几何不合理时，完整保留阶段 2.5 的 OpenCV 多策略兜底。
+        if (segmenter != null) {
+            val aiStartNs = System.nanoTime()
+            val aiResult = try {
+                segmenter.detect(bitmap)
+            } catch (t: Throwable) {
+                aiNote = "AI 异常：${t.message ?: t.javaClass.simpleName}"
+                null
+            }
+            aiAttempted = aiResult?.attempted ?: true
+            if (aiAttempted) run.attempts = 1
+            aiDurationMs = if (aiResult != null) {
+                aiResult.durationMs
+            } else if (aiAttempted) {
+                (System.nanoTime() - aiStartNs) / 1_000_000L
+            } else {
+                0L
+            }
+            val candidate = aiResult?.corners
+            if (candidate != null && candidate.size == 4) {
+                val ordered = DocumentGeometry.orderCorners(candidate)
+                val area = DocumentGeometry.quadArea(ordered)
+                val valid = DocumentGeometry.isValidQuad(ordered, MIN_AREA_RATIO) &&
+                    area <= MAX_AREA_RATIO &&
+                    DocumentGeometry.isReasonableAspect(
+                        ordered,
+                        bitmap.width,
+                        bitmap.height,
+                        MAX_ASPECT_RATIO,
+                    )
+                if (valid) {
+                    val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+                    return DetectionResult(
+                        corners = ordered,
+                        durationMs = durationMs,
+                        frameWidth = bitmap.width,
+                        frameHeight = bitmap.height,
+                        strategy = aiResult.strategy ?: "ai-segmenter",
+                        failure = null,
+                        failureDetail = null,
+                        largestContourRatio = area,
+                        attempts = 1,
+                        aiAttempted = true,
+                        aiDurationMs = aiDurationMs,
+                    )
+                }
+                aiNote = "AI 四边形未通过面积/凸性/长宽比校验"
+            } else {
+                aiNote = aiResult?.detail
+                    ?: if (aiAttempted) "AI 未给出有效四边形" else null
+            }
+        }
 
         val rgba = Mat()
         val working = Mat()
@@ -171,6 +236,8 @@ object DocumentDetector {
                 failureDetail = null,
                 largestContourRatio = max(run.maxAreaRatio, success.areaRatio),
                 attempts = run.attempts,
+                aiAttempted = aiAttempted,
+                aiDurationMs = aiDurationMs,
             )
         }
 
@@ -178,9 +245,17 @@ object DocumentDetector {
             .map { it.failure }
             .maxByOrNull { it.ordinal }
             ?: DetectionFailure.NO_CONTOUR
-        val detail = run.failures.joinToString("；") { item ->
+        val openCvDetail = run.failures.joinToString("；") { item ->
             val note = item.note?.takeIf { it.isNotBlank() }?.let { "，$it" } ?: ""
             "${item.strategy} → ${item.failure.label}（最大轮廓 ${(item.maxAreaRatio * 100f).roundToInt()}%$note）"
+        }
+        val detail = buildString {
+            if (aiAttempted && !aiNote.isNullOrBlank()) {
+                append("AI 找边：")
+                append(aiNote)
+                append("；")
+            }
+            append(openCvDetail)
         }.take(MAX_FAILURE_DETAIL_LENGTH)
 
         return DetectionResult(
@@ -193,6 +268,8 @@ object DocumentDetector {
             failureDetail = detail.ifBlank { null },
             largestContourRatio = run.maxAreaRatio,
             attempts = run.attempts,
+            aiAttempted = aiAttempted,
+            aiDurationMs = aiDurationMs,
         )
     }
 

@@ -6,8 +6,13 @@ import com.offlinescanner.app.cv.DocumentGeometry
 import com.offlinescanner.app.cv.ImageNormalizer
 import com.offlinescanner.app.cv.PageProcessor
 import com.offlinescanner.app.debug.DiagnosticsLog
+import com.offlinescanner.app.inference.AssetModelStore
+import com.offlinescanner.app.inference.BundledModels
+import com.offlinescanner.app.ocr.OcrCodec
+import com.offlinescanner.app.ocr.OcrPageResult
 import com.offlinescanner.app.pdf.PdfExportResult
 import com.offlinescanner.app.pdf.PdfExporter
+import com.offlinescanner.app.pdf.PdfPageInput
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +31,15 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+
+data class PageOcrText(
+    val pageId: String,
+    val displayIndex: Int,
+    /** null 表示该页尚未识别或文本文件缺失。 */
+    val text: String?,
+)
+
+private const val PDF_EXPORTER_MODE = "PDFBox 双层可搜索"
 
 private sealed interface PendingInput {
     data class LocalFile(val file: File) : PendingInput
@@ -49,6 +63,7 @@ class ScanRepository(
     private val scansRoot = File(appContext.filesDir, SCANS_DIR_NAME)
     private val trashRoot = File(appContext.filesDir, TRASH_DIR_NAME)
     private val importCacheDir = File(appContext.cacheDir, IMPORT_CACHE_DIR_NAME)
+    private val modelStore = AssetModelStore(appContext, diagnostics)
     private val mutex = Mutex()
     private val json = Json {
         ignoreUnknownKeys = true
@@ -105,7 +120,8 @@ class ScanRepository(
             mergeIntoKnown(updated)
 
             val dir = documentDir(docId)
-            listOfNotNull(page.rawFile, page.processedFile, page.ocrTextFile).forEach { fileName ->
+            val ocrJson = pageNumberFromRawFileName(page.rawFile)?.let(::ocrJsonFileName)
+            listOfNotNull(page.rawFile, page.processedFile, page.ocrTextFile, ocrJson).forEach { fileName ->
                 val file = resolveChild(dir, fileName)
                 if (file != null && file.exists() && !file.delete()) {
                     diagnostics.warn("Document", "页面文件删除失败（将遗留为无引用文件）：${file.name}")
@@ -147,8 +163,9 @@ class ScanRepository(
     }
 
     /**
-     * 阶段二：按归一化四角和滤镜处理原始全分辨率页面，生成 page_{n}_processed.jpg，
+     * 按归一化四角和滤镜处理原始全分辨率页面，生成 page_{n}_processed.jpg，
      * 并原子更新 metadata.json 中的 corners / filter / processedFile。
+     * 阶段三起：裁剪/滤镜改变会清除旧 OCR 文本与坐标 JSON；完全未变时沿用成品图和 OCR。
      */
     suspend fun processPage(
         docId: String,
@@ -169,6 +186,18 @@ class ScanRepository(
             val rawFile = resolveChild(dir, page.rawFile) ?: throw IOException("原始图片路径无效")
             if (!rawFile.isFile) throw IOException("原始图片文件缺失")
             val processedFile = resolveChild(dir, processedName) ?: throw IOException("成品图路径无效")
+
+            // 角点与滤镜都未变化且成品图仍在时，直接沿用旧图与既有 OCR，
+            // 避免无意义重编码改变文件版本，让有效 OCR 坐标被误判为过期。
+            if (processedFile.isFile &&
+                page.processedFile == processedFile.name &&
+                page.filter == filter &&
+                page.corners == corners
+            ) {
+                diagnostics.info("Processed", "裁剪与滤镜未变化，沿用现有成品图与 OCR：${processedFile.name}")
+                return@withLock page
+            }
+
             val backup = File(dir, "$processedName.bak")
             backup.delete()
             val hadOldProcessed = processedFile.isFile
@@ -181,6 +210,13 @@ class ScanRepository(
                 }
             }
 
+            // 只有裁剪/滤镜/来源图片确实变化时才清除 OCR；未改动的页面保留既有 OCR。
+            val ocrBecomesStale = page.ocrTextFile != null && (
+                !hadOldProcessed ||
+                    page.processedFile != processedFile.name ||
+                    page.filter != filter ||
+                    page.corners != corners
+                )
             var persisted = false
             try {
                 val result = PageProcessor.renderToJpeg(
@@ -194,6 +230,7 @@ class ScanRepository(
                     processedFile = processedFile.name,
                     filter = filter,
                     corners = corners,
+                    ocrTextFile = if (ocrBecomesStale) null else page.ocrTextFile,
                 )
                 val updatedDoc = current.copy(
                     pages = current.pages.map { if (it.id == pageId) updatedPage else it },
@@ -208,6 +245,16 @@ class ScanRepository(
                         "${result.width}×${result.height} px，JPEG ${PageProcessor.PROCESSED_JPEG_QUALITY}，" +
                         "耗时 ${result.durationMs} ms，大小 ${formatBytesForLog(result.fileBytes)}",
                 )
+                if (ocrBecomesStale) {
+                    val pageNumber = pageNumberFromRawFileName(page.rawFile)
+                    if (pageNumber != null) {
+                        deleteOcrFilesLocked(dir, pageNumber)
+                    }
+                    diagnostics.info(
+                        "OCR",
+                        "裁剪/滤镜已变化，旧 OCR 文本与坐标 JSON 已清除，需要重新识别：${page.rawFile}",
+                    )
+                }
                 updatedPage
             } catch (t: Throwable) {
                 // 元数据未提交时才回滚成品图，避免 metadata 与滤镜/角点不一致。
@@ -229,8 +276,9 @@ class ScanRepository(
     }
 
     /**
-     * 阶段二：按页面顺序导出多页 PDF。processedFile 存在则优先使用，否则回退 rawFile。
-     * 输出 export_{docId}.pdf，不改变文档排序与 updatedAt。
+     * 阶段三：导出双层 PDF（PDFBox-Android）。
+     * processedFile 优先，无则回退 rawFile；有 OCR JSON 且 sourceFile 与当前图片一致的页面
+     * 会附加不可见文字层，其余页面仍作为纯图片页正常导出。
      */
     suspend fun exportPdf(docId: String): PdfExportResult = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -238,25 +286,129 @@ class ScanRepository(
             if (document.pages.isEmpty()) throw IOException("文档没有页面，无法导出 PDF")
             val dir = documentDir(docId)
             var fallbackToRaw = 0
-            val pageFiles = document.pages.mapIndexed { index, page ->
+            var ocrJsonProblems = 0
+            val pages = document.pages.mapIndexed { index, page ->
                 val processed = page.processedFile?.let { resolveChild(dir, it) }?.takeIf { it.isFile }
-                if (processed != null) {
+                val imageFile = if (processed != null) {
                     processed
                 } else {
                     fallbackToRaw++
                     resolveChild(dir, page.rawFile)?.takeIf { it.isFile }
                         ?: throw IOException("第 ${index + 1} 页图片文件缺失，无法导出")
                 }
+                val ocr = if (page.ocrTextFile != null) {
+                    readOcrJsonLocked(dir, page, imageFile).also { parsed ->
+                        if (parsed == null) ocrJsonProblems++
+                    }
+                } else {
+                    null
+                }
+                PdfPageInput(imageFile = imageFile, ocr = ocr)
             }
+            val fontFile = modelStore.ensure(BundledModels.PdfFont)
             val output = File(dir, exportPdfFileName(docId))
-            val result = PdfExporter.export(pageFiles, output)
+            val tempDir = File(appContext.cacheDir, "pdfbox")
+            val result = PdfExporter.export(
+                pages = pages,
+                outputFile = output,
+                fontFile = fontFile,
+                tempDir = tempDir,
+            )
             diagnostics.info(
                 "PDF",
-                "PDF 导出完成：${output.name}，${result.pageCount} 页，耗时 ${result.durationMs} ms，" +
-                    "大小 ${formatBytesForLog(result.fileBytes)}，嵌入 JPEG 质量 ${PdfExporter.EMBED_JPEG_QUALITY}，" +
-                    "回退原图 $fallbackToRaw 页",
+                "PDF 导出完成（$PDF_EXPORTER_MODE）：${output.name}，${result.pageCount} 页，" +
+                    "可搜索文字层 ${result.searchablePageCount} 页 / ${result.ocrLineCount} 行，" +
+                    "纯图 ${result.pageCount - result.searchablePageCount} 页；" +
+                    "耗时 ${result.durationMs} ms，大小 ${formatBytesForLog(result.fileBytes)}，" +
+                    "嵌入 JPEG 质量 ${PdfExporter.EMBED_JPEG_QUALITY}（DCT 原样嵌入 ${formatBytesForLog(result.embeddedImageBytes)}），" +
+                    "字体 ${result.fontFileName.ifEmpty { "未使用" }}（子集嵌入=${result.fontEmbeddedAsSubset}），" +
+                    "回退原图 $fallbackToRaw 页，OCR JSON 缺失/失效 $ocrJsonProblems 页",
             )
             result
+        }
+    }
+
+    /**
+     * 保存某页 OCR 结果：文本写入 page_{n}_ocr.txt，结构化结果写入 page_{n}_ocr.json，
+     * 并更新 metadata.json 的 ocrTextFile。写入前校验页面图片未在识别期间被重新裁剪。
+     */
+    suspend fun saveOcrResult(
+        docId: String,
+        pageId: String,
+        expectedSourceFile: String,
+        expectedSourceModifiedMs: Long,
+        expectedSourceBytes: Long,
+        result: OcrPageResult,
+    ): PageMeta = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val current = readDocumentLocked(docId) ?: throw IOException("文档不存在或已被删除")
+            val page = current.pages.firstOrNull { it.id == pageId }
+                ?: throw IOException("页面不存在或已被删除")
+            val dir = documentDir(docId)
+            val currentSourceFile = currentImageFileLocked(dir, page)
+                ?: throw IOException("页面图片文件缺失")
+            val currentSource = currentSourceFile.name
+            if (currentSource != expectedSourceFile ||
+                currentSourceFile.lastModified() != expectedSourceModifiedMs ||
+                currentSourceFile.length() != expectedSourceBytes
+            ) {
+                throw IOException("页面图像已被重新裁剪或替换，本次识别结果已丢弃，请重新识别")
+            }
+            val pageNumber = pageNumberFromRawFileName(page.rawFile)
+                ?: throw IOException("原始页面文件名不符合 page_{n}_raw.jpg 规则")
+            val textName = ocrFileName(pageNumber)
+            val jsonName = ocrJsonFileName(pageNumber)
+            val textFile = resolveChild(dir, textName) ?: throw IOException("OCR 文本路径无效")
+            val jsonFile = resolveChild(dir, jsonName) ?: throw IOException("OCR JSON 路径无效")
+
+            val normalized = result.copy(
+                sourceFile = currentSource,
+                sourceModifiedMs = currentSourceFile.lastModified(),
+                sourceBytes = currentSourceFile.length(),
+                fullText = result.lines.joinToString("\n") { it.text },
+            )
+            writeTextAtomic(textFile, normalized.fullText)
+            writeTextAtomic(jsonFile, OcrCodec.encode(normalized))
+
+            val updatedPage = page.copy(ocrTextFile = textName)
+            val updatedDoc = current.copy(
+                pages = current.pages.map { if (it.id == pageId) updatedPage else it },
+            )
+            persistMetadataLocked(updatedDoc)
+            mergeIntoKnown(updatedDoc)
+            diagnostics.info(
+                "OCR",
+                "OCR 结果已保存：${page.rawFile} → $textName / $jsonName，" +
+                    "${normalized.lines.size} 行，文本 ${formatBytesForLog(textFile.length())}，" +
+                    "JSON ${formatBytesForLog(jsonFile.length())}",
+            )
+            updatedPage
+        }
+    }
+
+    suspend fun readOcrText(docId: String, pageId: String): String? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val doc = readDocumentLocked(docId) ?: return@withLock null
+            val page = doc.pages.firstOrNull { it.id == pageId } ?: return@withLock null
+            val name = page.ocrTextFile ?: return@withLock null
+            val file = resolveChild(documentDir(docId), name)?.takeIf { it.isFile } ?: return@withLock null
+            file.readText(Charsets.UTF_8)
+        }
+    }
+
+    /** 按文档页面顺序返回各页已有 OCR 文本，供“查看识别文字 / 复制全部文本”使用。 */
+    suspend fun readAllOcrTexts(docId: String): List<PageOcrText> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val doc = readDocumentLocked(docId) ?: return@withLock emptyList()
+            val dir = documentDir(docId)
+            doc.pages.mapIndexed { index, page ->
+                val file = page.ocrTextFile?.let { resolveChild(dir, it) }?.takeIf { it.isFile }
+                PageOcrText(
+                    pageId = page.id,
+                    displayIndex = index + 1,
+                    text = file?.readText(Charsets.UTF_8),
+                )
+            }
         }
     }
 
@@ -514,6 +666,69 @@ class ScanRepository(
             if (candidate.parentFile == canonicalDir) candidate else null
         } catch (_: IOException) {
             null
+        }
+    }
+
+    /** 当前展示/OCR/PDF 使用的页面图：有成品图优先，否则原图。 */
+    private fun currentImageFileLocked(dir: File, page: PageMeta): File? {
+        val processed = page.processedFile?.let { resolveChild(dir, it) }?.takeIf { it.isFile }
+        if (processed != null) return processed
+        return resolveChild(dir, page.rawFile)?.takeIf { it.isFile }
+    }
+
+    private fun readOcrJsonLocked(dir: File, page: PageMeta, imageFile: File): OcrPageResult? {
+        val pageNumber = pageNumberFromRawFileName(page.rawFile) ?: return null
+        val jsonFile = resolveChild(dir, ocrJsonFileName(pageNumber))?.takeIf { it.isFile } ?: run {
+            diagnostics.warn("PDF", "OCR JSON 缺失，页面将以纯图片导出：${page.rawFile}")
+            return null
+        }
+        return try {
+            val parsed = OcrCodec.decode(jsonFile.readText(Charsets.UTF_8))
+            val sourceNameChanged = parsed.sourceFile != imageFile.name
+            val sourceVersionChanged = (parsed.sourceModifiedMs != 0L &&
+                parsed.sourceModifiedMs != imageFile.lastModified()) ||
+                (parsed.sourceBytes != 0L && parsed.sourceBytes != imageFile.length())
+            if (sourceNameChanged || sourceVersionChanged) {
+                diagnostics.warn(
+                    "PDF",
+                    "OCR JSON 与当前页面图不一致（记录=${parsed.sourceFile}，" +
+                        "当前=${imageFile.name}），跳过该页文字层；请重新识别：${page.rawFile}",
+                )
+                null
+            } else {
+                parsed
+            }
+        } catch (t: Throwable) {
+            diagnostics.error("PDF", "OCR JSON 解析失败，该页按纯图片导出：${jsonFile.name}", t)
+            null
+        }
+    }
+
+    private fun deleteOcrFilesLocked(dir: File, pageNumber: Int) {
+        listOf(ocrFileName(pageNumber), ocrJsonFileName(pageNumber)).forEach { name ->
+            val file = resolveChild(dir, name) ?: return@forEach
+            if (file.isFile && !file.delete()) {
+                diagnostics.warn("OCR", "旧 OCR 文件删除失败：${file.name}")
+            }
+        }
+    }
+
+    private fun writeTextAtomic(target: File, text: String) {
+        val parent = target.parentFile ?: throw IOException("OCR 输出目录无效")
+        if (!parent.exists() && !parent.mkdirs()) throw IOException("无法创建 OCR 输出目录")
+        val temp = File(parent, target.name + ".part")
+        temp.delete()
+        try {
+            FileOutputStream(temp).use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            moveAtomically(temp, target)
+        } catch (t: Throwable) {
+            temp.delete()
+            if (t is IOException) throw t
+            throw IOException("写入 ${target.name} 失败：${t.message ?: "未知错误"}", t)
         }
     }
 

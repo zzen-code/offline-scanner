@@ -54,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,8 +74,10 @@ import com.offlinescanner.app.data.MAX_IMPORT_IMAGES
 import com.offlinescanner.app.data.PageMeta
 import com.offlinescanner.app.data.displayName
 import com.offlinescanner.app.ui.components.FileImage
+import com.offlinescanner.app.ui.components.copyPlainText
 import com.offlinescanner.app.ui.components.formatBytes
 import com.offlinescanner.app.ui.components.formatDocumentTime
+import kotlinx.coroutines.launch
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -84,6 +87,7 @@ fun DocumentScreen(
     onOpenPage: (String) -> Unit,
     onEditPage: (String) -> Unit,
     onAddFromCamera: () -> Unit,
+    onOpenOcrText: () -> Unit,
     viewModel: DocumentViewModel,
 ) {
     val context = LocalContext.current
@@ -92,6 +96,24 @@ fun DocumentScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var pageToDelete by remember { mutableStateOf<PageMeta?>(null) }
     var confirmDeleteDocument by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val copyAllOcr: () -> Unit = {
+        scope.launch {
+            try {
+                val text = viewModel.allOcrText()
+                when {
+                    text.isBlank() -> snackbarHostState.showSnackbar("还没有可复制的识别文字")
+                    copyPlainText(context, "OCR 文字", text) ->
+                        snackbarHostState.showSnackbar("已复制全部识别文字")
+
+                    else -> snackbarHostState.showSnackbar("系统剪贴板不可用")
+                }
+            } catch (t: Throwable) {
+                app.diagnostics.error("OCR", "复制全部识别文字失败", t)
+                snackbarHostState.showSnackbar("读取识别文字失败：${t.message ?: "请查看诊断日志"}")
+            }
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(MAX_IMPORT_IMAGES),
@@ -202,7 +224,7 @@ fun DocumentScreen(
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "每页保留全分辨率正向原图；可裁剪、切换滤镜并导出多页 PDF，全部在本机完成。",
+                                    text = "每页保留全分辨率正向原图；可裁剪、切换滤镜、离线识别文字并导出双层可搜索 PDF，全部在本机完成。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -212,9 +234,24 @@ fun DocumentScreen(
                         if (document.pages.isNotEmpty()) {
                             item {
                                 DocumentPdfActions(
-                                    enabled = !state.busy,
+                                    enabled = !state.busy && !state.ocrRunning,
                                     onExport = { viewModel.exportPdf(share = false) },
                                     onShare = { viewModel.exportPdf(share = true) },
+                                )
+                            }
+                            item {
+                                DocumentOcrActions(
+                                    pageCount = document.pages.size,
+                                    recognizedCount = document.pages.count { it.ocrTextFile != null },
+                                    enabled = !state.busy,
+                                    ocrRunning = state.ocrRunning,
+                                    ocrCompleted = state.ocrCompleted,
+                                    ocrTotal = state.ocrTotal,
+                                    ocrCurrentPage = state.ocrCurrentDisplayPage,
+                                    ocrRecognizedLines = state.ocrRecognizedLines,
+                                    onRecognize = { viewModel.recognizeMissingOrAllPages() },
+                                    onOpenText = onOpenOcrText,
+                                    onCopyAll = copyAllOcr,
                                 )
                             }
                         }
@@ -377,6 +414,114 @@ private fun DocumentBottomBar(
 }
 
 @Composable
+private fun DocumentOcrActions(
+    pageCount: Int,
+    recognizedCount: Int,
+    enabled: Boolean,
+    ocrRunning: Boolean,
+    ocrCompleted: Int,
+    ocrTotal: Int,
+    ocrCurrentPage: Int,
+    ocrRecognizedLines: Int,
+    onRecognize: () -> Unit,
+    onOpenText: () -> Unit,
+    onCopyAll: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "识别文字（OCR）",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (recognizedCount > 0) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                ) {
+                    Text(
+                        text = "已识别 $recognizedCount / $pageCount 页",
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (recognizedCount > 0) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "离线中文印刷体识别（PP-OCRv4）。只识别当前成品图；重新裁剪或更换滤镜后，旧文字会自动清除并提示重新识别。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (ocrRunning) {
+                Spacer(Modifier.height(10.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "正在识别：已完成 $ocrCompleted/$ocrTotal 页" +
+                        (if (ocrCurrentPage > 0) "，当前第 $ocrCurrentPage 页" else "") +
+                        "，累计 $ocrRecognizedLines 行。可返回或继续浏览，识别不会阻塞界面。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onRecognize,
+                    enabled = enabled && !ocrRunning && pageCount > 0,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                ) {
+                    Text(
+                        text = when {
+                            ocrRunning -> "识别中…"
+                            recognizedCount < pageCount -> "识别缺失页"
+                            else -> "重新识别全部"
+                        },
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenText,
+                    enabled = pageCount > 0,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                ) {
+                    Text("查看文字")
+                }
+            }
+            TextButton(
+                onClick = onCopyAll,
+                enabled = recognizedCount > 0,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("一键复制全部文字")
+            }
+        }
+    }
+}
+
+@Composable
 private fun DocumentPdfActions(
     enabled: Boolean,
     onExport: () -> Unit,
@@ -511,7 +656,8 @@ private fun PageCard(
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = formatBytes(fileSize),
+                        text = formatBytes(fileSize) + " · " +
+                            if (page.ocrTextFile != null) "OCR 已识别" else "OCR 未识别",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

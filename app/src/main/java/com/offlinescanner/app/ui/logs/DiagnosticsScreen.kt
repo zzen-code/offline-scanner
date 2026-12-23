@@ -241,6 +241,15 @@ private fun EnvironmentCard(
                 },
             )
             EnvironmentRow(
+                label = "ONNX Runtime",
+                value = environment.onnxRuntimeStatus,
+                valueColor = if (environment.onnxRuntimeReady) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.error
+                },
+            )
+            EnvironmentRow(
                 label = "全局异常捕获",
                 value = if (environment.crashHandlerEnabled) "已启用" else "未启用",
                 valueColor = MaterialTheme.colorScheme.primary,
@@ -249,7 +258,7 @@ private fun EnvironmentCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "当前保留 $logCount 条日志。此页汇总设备信息、OpenCV 初始化、原图/成品/PDF 处理耗时、最近崩溃堆栈，以及实时找边的策略命中、失败原因统计与最近 40 次耗时，一键复制后直接粘贴反馈即可。",
+                text = "当前保留 $logCount 条日志。此页汇总设备信息、OpenCV 与 ONNX Runtime 初始化、OCR 模型加载/单页识别耗时与行数、双层 PDF 模式/字体子集/耗时、原图/成品处理、最近崩溃堆栈，以及实时找边的 AI 命中/兜底与策略统计，一键复制后直接粘贴反馈即可。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

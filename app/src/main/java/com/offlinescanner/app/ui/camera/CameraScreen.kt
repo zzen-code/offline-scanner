@@ -176,7 +176,7 @@ private fun CameraContent(
     val context = LocalContext.current
     val app = remember(context) { context.applicationContext as OfflineScannerApp }
     val lifecycleOwner = LocalLifecycleOwner.current
-    val controller = remember { CameraController(context, app.diagnostics) }
+    val controller = remember { CameraController(context, app.diagnostics, app.aiEdgeSegmenter) }
     val edgeState by controller.edgeState.collectAsStateWithLifecycle()
     val edgeAnalysisAvailable = remember { OpenCvRuntime.isReady() }
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()

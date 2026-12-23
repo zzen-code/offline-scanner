@@ -18,6 +18,8 @@ import com.offlinescanner.app.ui.list.HomeScreen
 import com.offlinescanner.app.ui.list.HomeViewModel
 import com.offlinescanner.app.ui.logs.DiagnosticsScreen
 import com.offlinescanner.app.ui.logs.DiagnosticsViewModel
+import com.offlinescanner.app.ui.ocr.OcrTextScreen
+import com.offlinescanner.app.ui.ocr.OcrTextViewModel
 import com.offlinescanner.app.ui.preview.DocumentScreen
 import com.offlinescanner.app.ui.preview.DocumentViewModel
 import com.offlinescanner.app.ui.preview.PagePreviewScreen
@@ -36,6 +38,10 @@ object AppRoutes {
     const val PAGE = "page/{docId}/{pageId}"
 
     fun page(docId: String, pageId: String): String = "page/$docId/$pageId"
+
+    const val OCR_TEXT = "ocr/{docId}"
+
+    fun ocrText(docId: String): String = "ocr/$docId"
 
     const val CROP = "crop/{docId}/{pageId}?fromNew={fromNew}"
 
@@ -106,6 +112,7 @@ fun AppNavHost() {
                     navController.navigate(AppRoutes.crop(docId, pageId, fromNew = false))
                 },
                 onAddFromCamera = { navController.navigate(AppRoutes.camera(docId)) },
+                onOpenOcrText = { navController.navigate(AppRoutes.ocrText(docId)) },
                 viewModel = viewModel,
             )
         }
@@ -158,6 +165,20 @@ fun AppNavHost() {
             )
             PagePreviewScreen(
                 pageId = pageId,
+                onBack = { navController.popBackStack() },
+                viewModel = viewModel,
+            )
+        }
+
+        composable(
+            route = AppRoutes.OCR_TEXT,
+            arguments = listOf(navArgument("docId") { type = NavType.StringType }),
+        ) { entry ->
+            val docId = entry.arguments?.getString("docId").orEmpty()
+            val viewModel: OcrTextViewModel = viewModel(
+                factory = OcrTextViewModel.factory(app, docId),
+            )
+            OcrTextScreen(
                 onBack = { navController.popBackStack() },
                 viewModel = viewModel,
             )

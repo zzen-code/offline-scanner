@@ -86,6 +86,8 @@ fun processedFileName(pageNumber: Int): String = "page_${pageNumber}_processed.j
 
 fun ocrFileName(pageNumber: Int): String = "page_${pageNumber}_ocr.txt"
 
+fun ocrJsonFileName(pageNumber: Int): String = "page_${pageNumber}_ocr.json"
+
 fun exportPdfFileName(docId: String): String = "export_${docId}.pdf"
 
 private val RAW_FILE_NAME_REGEX = Regex("^page_(\\d+)_raw\\.jpg$")

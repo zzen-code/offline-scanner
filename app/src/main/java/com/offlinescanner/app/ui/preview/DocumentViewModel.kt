@@ -11,12 +11,15 @@ import com.offlinescanner.app.OfflineScannerApp
 import com.offlinescanner.app.data.DocumentMeta
 import com.offlinescanner.app.data.PageMeta
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -29,6 +32,11 @@ class DocumentViewModel(
         val loading: Boolean = true,
         val document: DocumentMeta? = null,
         val busy: Boolean = false,
+        val ocrRunning: Boolean = false,
+        val ocrCompleted: Int = 0,
+        val ocrTotal: Int = 0,
+        val ocrCurrentDisplayPage: Int = 0,
+        val ocrRecognizedLines: Int = 0,
     )
 
     sealed interface Event {
@@ -113,6 +121,129 @@ class DocumentViewModel(
         if (processed != null && processed.isFile) return processed
         return rawFileFor(page)
     }
+
+    /**
+     * 批量 OCR：优先只处理尚未识别的页面；若所有页都已识别，则重新识别全部。
+     * OCR 使用独立运行状态，不占用 busy，因此返回、查看页面都不会被阻塞。
+     */
+    fun recognizeMissingOrAllPages() {
+        val doc = _uiState.value.document ?: return
+        if (doc.pages.isEmpty() || _uiState.value.ocrRunning || _uiState.value.busy) return
+        val missing = doc.pages.filter { it.ocrTextFile == null }
+        startOcr(if (missing.isNotEmpty()) missing else doc.pages)
+    }
+
+    fun recognizePage(pageId: String) {
+        if (_uiState.value.ocrRunning || _uiState.value.busy) return
+        val page = _uiState.value.document?.pages?.firstOrNull { it.id == pageId } ?: return
+        startOcr(listOf(page))
+    }
+
+    private fun startOcr(targets: List<PageMeta>) {
+        if (targets.isEmpty() || _uiState.value.ocrRunning) return
+        _uiState.update {
+            it.copy(
+                ocrRunning = true,
+                ocrCompleted = 0,
+                ocrTotal = targets.size,
+                ocrCurrentDisplayPage = 0,
+                ocrRecognizedLines = 0,
+            )
+        }
+        viewModelScope.launch {
+            var succeeded = 0
+            var lines = 0
+            var failures = 0
+            var lastFailure: String? = null
+            try {
+                for ((index, target) in targets.withIndex()) {
+                    ensureActive()
+                    val doc = repository.documents.value.firstOrNull { it.docId == docId }
+                    val page = doc?.pages?.firstOrNull { it.id == target.id }
+                    val displayPage = doc?.pages?.indexOfFirst { it.id == target.id }?.plus(1) ?: 0
+                    _uiState.update {
+                        it.copy(
+                            ocrCompleted = index,
+                            ocrCurrentDisplayPage = displayPage,
+                            ocrTotal = targets.size,
+                        )
+                    }
+                    if (page == null) {
+                        failures++
+                        lastFailure = "页面已被删除"
+                        continue
+                    }
+                    try {
+                        val sourceFile = displayFileFor(page)
+                            ?: throw IllegalStateException("页面图片缺失")
+                        val sourceModifiedMs = sourceFile.lastModified()
+                        val sourceBytes = sourceFile.length()
+                        val result = withContext(Dispatchers.Default) {
+                            app.ocrEngine.recognizeFile(sourceFile)
+                        }
+                        repository.saveOcrResult(
+                            docId = docId,
+                            pageId = page.id,
+                            expectedSourceFile = sourceFile.name,
+                            expectedSourceModifiedMs = sourceModifiedMs,
+                            expectedSourceBytes = sourceBytes,
+                            result = result,
+                        )
+                        succeeded++
+                        lines += result.lines.size
+                        _uiState.update {
+                            it.copy(
+                                ocrCompleted = index + 1,
+                                ocrRecognizedLines = lines,
+                            )
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        failures++
+                        lastFailure = t.message ?: t.javaClass.simpleName
+                        diagnostics.error(
+                            "OCR",
+                            "OCR 失败：doc=$docId page=${page.id} source=${displayFileFor(page)?.name ?: "-"}",
+                            t,
+                        )
+                        _uiState.update {
+                            it.copy(
+                                ocrCompleted = index + 1,
+                                ocrRecognizedLines = lines,
+                            )
+                        }
+                    }
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                diagnostics.error("OCR", "OCR 批处理异常：doc=$docId", t)
+                lastFailure = t.message ?: t.javaClass.simpleName
+            } finally {
+                _uiState.update {
+                    it.copy(
+                        ocrRunning = false,
+                        ocrCurrentDisplayPage = 0,
+                    )
+                }
+            }
+            val message = when {
+                failures == 0 && succeeded > 0 -> "OCR 完成：$succeeded 页，共 $lines 行"
+                succeeded > 0 -> "OCR 部分完成：$succeeded/$targets.size 页，$lines 行；$failures 页失败：${lastFailure ?: "请查看诊断日志"}"
+                else -> "OCR 失败：${lastFailure ?: "请查看诊断日志"}"
+            }
+            eventChannel.trySend(Event.Message(message))
+        }
+    }
+
+    /** 供“复制全部文字”使用；跨页以空行分隔，不添加页标题，保持纯文本可直接粘贴。 */
+    suspend fun allOcrText(): String =
+        repository.readAllOcrTexts(docId)
+            .mapNotNull { it.text?.takeIf(String::isNotEmpty) }
+            .joinToString("\n\n")
+
+    suspend fun ocrTextFor(pageId: String): String? = repository.readOcrText(docId, pageId)
 
     /** share=true：先导出再唤起系统分享面板；false：仅导出并提示结果。 */
     fun exportPdf(share: Boolean) {

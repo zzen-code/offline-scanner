@@ -4,6 +4,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -90,6 +91,44 @@ class ModelsTest {
         assertEquals(NormalizedPoint(1f, 0f), page.corners[1])
         assertEquals(NormalizedPoint(1f, 1f), page.corners[2])
         assertEquals(NormalizedPoint(0f, 1f), page.corners[3])
+        // 阶段一/二旧数据没有 OCR 字段，必须继续可读且视为未识别。
+        assertNull(page.ocrTextFile)
+        assertNull(page.processedFile)
+    }
+
+    @Test
+    fun legacyMetadataWithOcrTextFieldStillLoads() {
+        val legacyWithOcr = """
+            {
+              "schemaVersion": 1,
+              "docId": "doc-ocr",
+              "name": "阶段二OCR预留",
+              "createdAt": 10,
+              "updatedAt": 20,
+              "nextPageNumber": 2,
+              "pages": [
+                {
+                  "id": "p1",
+                  "rawFile": "page_1_raw.jpg",
+                  "processedFile": "page_1_processed.jpg",
+                  "filter": "ENHANCE",
+                  "ocrTextFile": "page_1_ocr.txt",
+                  "width": 100,
+                  "height": 200,
+                  "source": "GALLERY",
+                  "addedAt": 15
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = json.decodeFromString<DocumentMeta>(legacyWithOcr)
+
+        val page = decoded.pages.single()
+        assertEquals("page_1_ocr.txt", page.ocrTextFile)
+        assertEquals(FilterType.ENHANCE, page.filter)
+        assertEquals(PageSource.GALLERY, page.source)
+        assertEquals("page_1_ocr.json", ocrJsonFileName(1))
     }
 
     @Test
@@ -110,6 +149,7 @@ class ModelsTest {
         assertEquals("page_7_raw.jpg", rawFileName(7))
         assertEquals("page_7_processed.jpg", processedFileName(7))
         assertEquals("page_7_ocr.txt", ocrFileName(7))
+        assertEquals("page_7_ocr.json", ocrJsonFileName(7))
         assertEquals("export_doc-1.pdf", exportPdfFileName("doc-1"))
     }
 

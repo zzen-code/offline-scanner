@@ -114,7 +114,9 @@ class CropViewModel(
                 // 没有成品图的新页面先在采样图上自动找边；已处理页面沿用已保存角点。
                 if (page.processedFile == null) {
                     val detection = try {
-                        withContext(Dispatchers.Default) { PageProcessor.detectRawCorners(rawFile) }
+                        withContext(Dispatchers.Default) {
+                            PageProcessor.detectRawCorners(rawFile, segmenter = app.aiEdgeSegmenter)
+                        }
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
                         diagnostics.error("Crop", "自动找边失败：${page.rawFile}", t)
