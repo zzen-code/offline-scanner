@@ -30,6 +30,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.offlinescanner.app.data.displayName
 import com.offlinescanner.app.ui.components.FileImage
 import com.offlinescanner.app.ui.components.ForceDarkSystemBars
 import com.offlinescanner.app.ui.components.formatBytes
@@ -43,12 +44,13 @@ fun PagePreviewScreen(
     ForceDarkSystemBars()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val page = state.document?.pages?.firstOrNull { it.id == pageId }
-    val rawFile = remember(page?.rawFile) {
-        page?.let { viewModel.rawFileFor(it) }
+    val displayFile = remember(page?.processedFile, page?.rawFile) {
+        page?.let { viewModel.displayFileFor(it) }
     }
-    val fileSize = remember(rawFile?.absolutePath, rawFile?.lastModified()) {
-        if (rawFile != null && rawFile.isFile) rawFile.length() else 0L
+    val fileSize = remember(displayFile?.absolutePath, displayFile?.lastModified()) {
+        if (displayFile != null && displayFile.isFile) displayFile.length() else 0L
     }
+    val showingProcessed = page?.processedFile != null
 
     Box(
         modifier = Modifier
@@ -83,8 +85,8 @@ fun PagePreviewScreen(
 
             else -> {
                 FileImage(
-                    file = rawFile,
-                    contentDescription = "全分辨率原图预览",
+                    file = displayFile,
+                    contentDescription = if (showingProcessed) "成品图全屏预览" else "全分辨率原图预览",
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
                     maxDimension = 2400,
@@ -124,14 +126,19 @@ fun PagePreviewScreen(
             Spacer(Modifier.width(4.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "原图预览",
+                    text = if (showingProcessed) "成品预览" else "原图预览",
                     style = MaterialTheme.typography.titleMedium,
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
                 )
                 if (page != null) {
+                    val subtitle = if (showingProcessed) {
+                        "成品图 · ${page.filter.displayName()} · ${formatBytes(fileSize)}"
+                    } else {
+                        "${page.width} × ${page.height} px · ${formatBytes(fileSize)} · 原始全分辨率"
+                    }
                     Text(
-                        text = "${page.width} × ${page.height} px · ${formatBytes(fileSize)} · 原始文件全分辨率保存",
+                        text = subtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.74f),
                     )

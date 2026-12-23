@@ -30,8 +30,13 @@ class HomeViewModel(private val app: OfflineScannerApp) : ViewModel() {
     private val _isImporting = MutableStateFlow(false)
     val isImporting = _isImporting.asStateFlow()
 
-    private val messageChannel = Channel<String>(Channel.BUFFERED)
-    val messages = messageChannel.receiveAsFlow()
+    sealed interface Event {
+        data class Message(val text: String) : Event
+        data class OpenCrop(val docId: String, val pageId: String) : Event
+    }
+
+    private val eventChannel = Channel<Event>(Channel.BUFFERED)
+    val events = eventChannel.receiveAsFlow()
 
     init {
         viewModelScope.launch {
@@ -41,7 +46,7 @@ class HomeViewModel(private val app: OfflineScannerApp) : ViewModel() {
                 throw c
             } catch (t: Throwable) {
                 diagnostics.error("Home", "读取本地文档列表失败", t)
-                messageChannel.send("读取本地文档失败，请查看诊断日志")
+                eventChannel.send(Event.Message("读取本地文档失败，请查看诊断日志"))
             } finally {
                 _isLoading.value = false
             }
@@ -54,12 +59,18 @@ class HomeViewModel(private val app: OfflineScannerApp) : ViewModel() {
         viewModelScope.launch {
             try {
                 val outcome = repository.importFromGallery(uris, targetDocId = null)
-                messageChannel.send(outcome.summaryMessage())
+                val document = outcome.document
+                val firstAddedPage = document?.pages?.takeLast(outcome.addedPages)?.firstOrNull()
+                if (outcome.addedPages > 0 && document != null && firstAddedPage != null) {
+                    eventChannel.send(Event.OpenCrop(document.docId, firstAddedPage.id))
+                } else {
+                    eventChannel.send(Event.Message(outcome.summaryMessage()))
+                }
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
                 diagnostics.error("Home", "相册导入失败", t)
-                messageChannel.send("导入失败：${t.message ?: "请查看诊断日志"}")
+                eventChannel.send(Event.Message("导入失败：${t.message ?: "请查看诊断日志"}"))
             } finally {
                 _isImporting.value = false
             }

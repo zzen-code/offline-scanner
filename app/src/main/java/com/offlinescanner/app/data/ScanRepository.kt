@@ -2,8 +2,12 @@ package com.offlinescanner.app.data
 
 import android.content.Context
 import android.net.Uri
+import com.offlinescanner.app.cv.DocumentGeometry
 import com.offlinescanner.app.cv.ImageNormalizer
+import com.offlinescanner.app.cv.PageProcessor
 import com.offlinescanner.app.debug.DiagnosticsLog
+import com.offlinescanner.app.pdf.PdfExportResult
+import com.offlinescanner.app.pdf.PdfExporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,7 +32,6 @@ private sealed interface PendingInput {
     data class ContentUri(val uri: Uri) : PendingInput
 }
 
-private val PAGE_NUMBER_REGEX = Regex("^page_(\\d+)_raw\\.jpg$")
 private const val TRASH_DIR_NAME = "trash"
 private const val IMPORT_CACHE_DIR_NAME = "imports"
 
@@ -140,6 +143,120 @@ class ScanRepository(
                 diagnostics.warn("Document", "文档已移出列表，但回收目录清理失败：${trashDir.name}")
             }
             true
+        }
+    }
+
+    /**
+     * 阶段二：按归一化四角和滤镜处理原始全分辨率页面，生成 page_{n}_processed.jpg，
+     * 并原子更新 metadata.json 中的 corners / filter / processedFile。
+     */
+    suspend fun processPage(
+        docId: String,
+        pageId: String,
+        corners: List<NormalizedPoint>,
+        filter: FilterType,
+    ): PageMeta = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val current = readDocumentLocked(docId) ?: throw IOException("文档不存在或已被删除")
+            val page = current.pages.firstOrNull { it.id == pageId } ?: throw IOException("页面不存在或已被删除")
+            if (!DocumentGeometry.isValidQuad(corners)) {
+                throw IOException("裁剪角点无效，请重新调整四角")
+            }
+
+            val processedName = processedFileNameFor(page.rawFile)
+                ?: throw IOException("原始页面文件名不符合 page_{n}_raw.jpg 规则")
+            val dir = documentDir(docId)
+            val rawFile = resolveChild(dir, page.rawFile) ?: throw IOException("原始图片路径无效")
+            if (!rawFile.isFile) throw IOException("原始图片文件缺失")
+            val processedFile = resolveChild(dir, processedName) ?: throw IOException("成品图路径无效")
+            val backup = File(dir, "$processedName.bak")
+            backup.delete()
+            val hadOldProcessed = processedFile.isFile
+            if (hadOldProcessed) {
+                try {
+                    moveAtomically(processedFile, backup)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    throw IOException("无法备份旧成品图：${t.message ?: "未知错误"}", t)
+                }
+            }
+
+            var persisted = false
+            try {
+                val result = PageProcessor.renderToJpeg(
+                    rawFile = rawFile,
+                    outputFile = processedFile,
+                    corners = corners,
+                    filter = filter,
+                    jpegQuality = PageProcessor.PROCESSED_JPEG_QUALITY,
+                )
+                val updatedPage = page.copy(
+                    processedFile = processedFile.name,
+                    filter = filter,
+                    corners = corners,
+                )
+                val updatedDoc = current.copy(
+                    pages = current.pages.map { if (it.id == pageId) updatedPage else it },
+                    updatedAt = System.currentTimeMillis(),
+                )
+                persistMetadataLocked(updatedDoc)
+                persisted = true
+                mergeIntoKnown(updatedDoc)
+                diagnostics.info(
+                    "Processed",
+                    "成品图已生成：${processedFile.name}，滤镜=${filter.displayName()}，" +
+                        "${result.width}×${result.height} px，JPEG ${PageProcessor.PROCESSED_JPEG_QUALITY}，" +
+                        "耗时 ${result.durationMs} ms，大小 ${formatBytesForLog(result.fileBytes)}",
+                )
+                updatedPage
+            } catch (t: Throwable) {
+                // 元数据未提交时才回滚成品图，避免 metadata 与滤镜/角点不一致。
+                if (!persisted) {
+                    processedFile.delete()
+                    if (backup.isFile) {
+                        runCatching { moveAtomically(backup, processedFile) }
+                            .onFailure { diagnostics.error("Processed", "恢复旧成品图失败：$processedName", it) }
+                    }
+                }
+                if (t is CancellationException) throw t
+                diagnostics.error("Processed", "生成页面成品图失败（docId=$docId, pageId=$pageId）", t)
+                if (t is IOException) throw t
+                throw IOException(t.message ?: "处理页面失败", t)
+            } finally {
+                if (persisted) backup.delete()
+            }
+        }
+    }
+
+    /**
+     * 阶段二：按页面顺序导出多页 PDF。processedFile 存在则优先使用，否则回退 rawFile。
+     * 输出 export_{docId}.pdf，不改变文档排序与 updatedAt。
+     */
+    suspend fun exportPdf(docId: String): PdfExportResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val document = readDocumentLocked(docId) ?: throw IOException("文档不存在或已被删除")
+            if (document.pages.isEmpty()) throw IOException("文档没有页面，无法导出 PDF")
+            val dir = documentDir(docId)
+            var fallbackToRaw = 0
+            val pageFiles = document.pages.mapIndexed { index, page ->
+                val processed = page.processedFile?.let { resolveChild(dir, it) }?.takeIf { it.isFile }
+                if (processed != null) {
+                    processed
+                } else {
+                    fallbackToRaw++
+                    resolveChild(dir, page.rawFile)?.takeIf { it.isFile }
+                        ?: throw IOException("第 ${index + 1} 页图片文件缺失，无法导出")
+                }
+            }
+            val output = File(dir, exportPdfFileName(docId))
+            val result = PdfExporter.export(pageFiles, output)
+            diagnostics.info(
+                "PDF",
+                "PDF 导出完成：${output.name}，${result.pageCount} 页，耗时 ${result.durationMs} ms，" +
+                    "大小 ${formatBytesForLog(result.fileBytes)}，嵌入 JPEG 质量 ${PdfExporter.EMBED_JPEG_QUALITY}，" +
+                    "回退原图 $fallbackToRaw 页",
+            )
+            result
         }
     }
 
@@ -309,7 +426,7 @@ class ScanRepository(
     private fun nextPageNumberFor(meta: DocumentMeta?): Int {
         if (meta == null) return 1
         val maxFromPages = meta.pages.maxOfOrNull { page ->
-            PAGE_NUMBER_REGEX.matchEntire(page.rawFile)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            pageNumberFromRawFileName(page.rawFile) ?: 0
         } ?: 0
         return maxOf(meta.nextPageNumber, maxFromPages + 1, meta.pages.size + 1)
     }

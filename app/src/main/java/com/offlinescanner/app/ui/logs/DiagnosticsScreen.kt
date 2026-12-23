@@ -234,7 +234,11 @@ private fun EnvironmentCard(
             EnvironmentRow(
                 label = "OpenCV 初始化",
                 value = environment.openCvStatus,
-                valueColor = MaterialTheme.colorScheme.secondary,
+                valueColor = if (environment.openCvReady) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.error
+                },
             )
             EnvironmentRow(
                 label = "全局异常捕获",
@@ -245,7 +249,7 @@ private fun EnvironmentCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "当前保留 $logCount 条日志。此页会把设备信息、OpenCV 状态、原图分辨率、处理耗时与最近崩溃堆栈汇总为纯文本，一键复制后直接粘贴反馈即可。",
+                text = "当前保留 $logCount 条日志。此页会把设备信息、OpenCV 初始化结果、原图与成品处理耗时、PDF 导出、最近崩溃堆栈以及最近 40 次实时找边耗时汇总为纯文本，一键复制后直接粘贴反馈即可。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -12,6 +12,8 @@ import androidx.navigation.navArgument
 import com.offlinescanner.app.OfflineScannerApp
 import com.offlinescanner.app.ui.camera.CameraScreen
 import com.offlinescanner.app.ui.camera.CameraViewModel
+import com.offlinescanner.app.ui.crop.CropScreen
+import com.offlinescanner.app.ui.crop.CropViewModel
 import com.offlinescanner.app.ui.list.HomeScreen
 import com.offlinescanner.app.ui.list.HomeViewModel
 import com.offlinescanner.app.ui.logs.DiagnosticsScreen
@@ -35,6 +37,11 @@ object AppRoutes {
 
     fun page(docId: String, pageId: String): String = "page/$docId/$pageId"
 
+    const val CROP = "crop/{docId}/{pageId}?fromNew={fromNew}"
+
+    fun crop(docId: String, pageId: String, fromNew: Boolean): String =
+        "crop/$docId/$pageId?fromNew=$fromNew"
+
     const val DIAGNOSTICS = "diagnostics"
 }
 
@@ -56,6 +63,9 @@ fun AppNavHost() {
                 onOpenDocument = { docId -> navController.navigate(AppRoutes.document(docId)) },
                 onOpenCamera = { navController.navigate(AppRoutes.CAMERA_NEW) },
                 onOpenDiagnostics = { navController.navigate(AppRoutes.DIAGNOSTICS) },
+                onOpenCrop = { docId, pageId ->
+                    navController.navigate(AppRoutes.crop(docId, pageId, fromNew = true))
+                },
                 viewModel = viewModel,
             )
         }
@@ -70,15 +80,13 @@ fun AppNavHost() {
                 factory = CameraViewModel.factory(app, targetDocId),
             )
             CameraScreen(
-                targetDocId = targetDocId,
                 onClose = { navController.popBackStack() },
-                onDocumentSaved = { docId ->
-                    navController.navigate(AppRoutes.document(docId)) {
-                        // 新文档拍摄完成后移除相机页，返回键直接回到首页。
+                onPageReady = { docId, pageId ->
+                    navController.navigate(AppRoutes.crop(docId, pageId, fromNew = targetDocId == null)) {
+                        // 拍摄完成后移除相机页，直接进入裁剪与滤镜页；返回时到文档详情。
                         popUpTo(AppRoutes.CAMERA) { inclusive = true }
                     }
                 },
-                onPageAdded = { navController.popBackStack() },
                 viewModel = viewModel,
             )
         }
@@ -94,7 +102,44 @@ fun AppNavHost() {
             DocumentScreen(
                 onBack = { navController.popBackStack() },
                 onOpenPage = { pageId -> navController.navigate(AppRoutes.page(docId, pageId)) },
+                onEditPage = { pageId ->
+                    navController.navigate(AppRoutes.crop(docId, pageId, fromNew = false))
+                },
                 onAddFromCamera = { navController.navigate(AppRoutes.camera(docId)) },
+                viewModel = viewModel,
+            )
+        }
+
+        composable(
+            route = AppRoutes.CROP,
+            arguments = listOf(
+                navArgument("docId") { type = NavType.StringType },
+                navArgument("pageId") { type = NavType.StringType },
+                navArgument("fromNew") {
+                    type = NavType.BoolType
+                    defaultValue = false
+                },
+            ),
+        ) { entry ->
+            val docId = entry.arguments?.getString("docId").orEmpty()
+            val pageId = entry.arguments?.getString("pageId").orEmpty()
+            val fromNew = entry.arguments?.getBoolean("fromNew") ?: false
+            val viewModel: CropViewModel = viewModel(
+                factory = CropViewModel.factory(app, docId, pageId),
+            )
+            val finish: () -> Unit = {
+                if (fromNew) {
+                    // 新文档首次裁剪：裁剪页直接替换为文档详情，返回键不再回到相机或裁剪页。
+                    navController.navigate(AppRoutes.document(docId)) {
+                        popUpTo(AppRoutes.CROP) { inclusive = true }
+                    }
+                } else {
+                    navController.popBackStack()
+                }
+            }
+            CropScreen(
+                onDone = finish,
+                onCancel = finish,
                 viewModel = viewModel,
             )
         }

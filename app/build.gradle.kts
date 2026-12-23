@@ -13,12 +13,12 @@ android {
         applicationId = "com.offlinescanner.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-stage1"
+        versionCode = 2
+        versionName = "0.2.0-stage2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // 后续阶段引入 OpenCV/OCR 等原生库时，只保留 arm64-v8a。
-        // 阶段一未引入 OpenCV；APK 中仅含 AndroidX/CameraX 自带的 arm64-v8a 原生库。
+        // 阶段二引入 OpenCV，NDK 只保留 arm64-v8a；AAR 内其他 ABI 的 .so 不进入 APK。
+        // 阶段一 APK 中仅有 AndroidX/CameraX 自带的三个 arm64 原生库，阶段二额外增加 OpenCV 库。
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -77,6 +77,8 @@ dependencies {
 
     implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.serialization.json)
+    // 官方 Maven Central 坐标；AAR 自带 Java API 与 arm64-v8a/其他 ABI 原生库。
+    implementation(libs.opencv)
 
     testImplementation(libs.junit)
 }

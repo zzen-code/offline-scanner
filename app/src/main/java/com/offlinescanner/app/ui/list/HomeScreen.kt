@@ -71,6 +71,7 @@ fun HomeScreen(
     onOpenDocument: (String) -> Unit,
     onOpenCamera: () -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenCrop: (String, String) -> Unit,
     viewModel: HomeViewModel,
 ) {
     val documents by viewModel.documents.collectAsStateWithLifecycle()
@@ -79,8 +80,11 @@ fun HomeScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(viewModel) {
-        viewModel.messages.collect { message ->
-            snackbarHostState.showSnackbar(message)
+        viewModel.events.collect { event ->
+            when (event) {
+                is HomeViewModel.Event.Message -> snackbarHostState.showSnackbar(event.text)
+                is HomeViewModel.Event.OpenCrop -> onOpenCrop(event.docId, event.pageId)
+            }
         }
     }
 

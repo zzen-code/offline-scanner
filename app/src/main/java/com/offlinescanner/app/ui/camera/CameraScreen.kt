@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,8 +56,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -72,15 +78,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinescanner.app.OfflineScannerApp
 import com.offlinescanner.app.R
 import com.offlinescanner.app.camera.CameraController
+import com.offlinescanner.app.cv.OpenCvRuntime
+import com.offlinescanner.app.cv.PreviewOverlayMapper
 import com.offlinescanner.app.ui.components.ForceDarkSystemBars
 import java.io.File
 
 @Composable
 fun CameraScreen(
-    targetDocId: String?,
     onClose: () -> Unit,
-    onDocumentSaved: (String) -> Unit,
-    onPageAdded: () -> Unit,
+    onPageReady: (String, String) -> Unit,
     viewModel: CameraViewModel,
 ) {
     val context = LocalContext.current
@@ -126,14 +132,7 @@ fun CameraScreen(
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
-                is CameraViewModel.Event.Saved -> {
-                    if (targetDocId == null) {
-                        onDocumentSaved(event.docId)
-                    } else {
-                        onPageAdded()
-                    }
-                }
-
+                is CameraViewModel.Event.Saved -> onPageReady(event.docId, event.pageId)
                 is CameraViewModel.Event.Message -> snackbarHostState.showSnackbar(event.text)
             }
         }
@@ -176,8 +175,14 @@ private fun CameraContent(
     val context = LocalContext.current
     val app = remember(context) { context.applicationContext as OfflineScannerApp }
     val lifecycleOwner = LocalLifecycleOwner.current
-    val controller = remember { CameraController(context) }
+    val controller = remember { CameraController(context, app.diagnostics) }
+    val edgeState by controller.edgeState.collectAsStateWithLifecycle()
+    val edgeAnalysisAvailable = remember { OpenCvRuntime.isReady() }
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    DisposableEffect(controller) {
+        onDispose { controller.close() }
+    }
 
     var lensFacing by rememberSaveable { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
     var cameraReady by remember { mutableStateOf(false) }
@@ -252,6 +257,47 @@ private fun CameraContent(
             factory = { controller.previewView },
             modifier = Modifier.fillMaxSize(),
         )
+
+        // 实时找边叠加：只在 PreviewView 上画半透明轮廓，不参与也不保存拍照帧。
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val corners = edgeState.corners
+            val frameAspect = edgeState.frameAspectRatio
+            if (!uiState.saving && edgeState.found && corners != null && frameAspect != null) {
+                val mapped = PreviewOverlayMapper.mapToView(
+                    corners = corners,
+                    frameAspectRatio = frameAspect,
+                    viewWidth = size.width,
+                    viewHeight = size.height,
+                    mirroredHorizontally = lensFacing == CameraSelector.LENS_FACING_FRONT,
+                )
+                if (mapped != null) {
+                    val path = Path()
+                    mapped.forEachIndexed { index, point ->
+                        if (index == 0) {
+                            path.moveTo(point.x, point.y)
+                        } else {
+                            path.lineTo(point.x, point.y)
+                        }
+                    }
+                    path.close()
+                    drawPath(path, color = Color(0xFF69E6C1).copy(alpha = 0.13f))
+                    drawPath(
+                        path = path,
+                        color = Color(0xFF9BFFE0),
+                        style = Stroke(
+                            width = 2.5.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                        ),
+                    )
+                    mapped.forEach { point ->
+                        val center = Offset(point.x, point.y)
+                        drawCircle(color = Color.White, radius = 4.5.dp.toPx(), center = center)
+                        drawCircle(color = Color(0xFF0E5B4A), radius = 2.dp.toPx(), center = center)
+                    }
+                }
+            }
+        }
 
         // 顶部/底部渐变遮罩，保证白色控件在取景画面上可读。
         Box(
@@ -373,8 +419,13 @@ private fun CameraContent(
                 .padding(start = 24.dp, end = 24.dp, bottom = 26.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            val hintText = when {
+                !edgeAnalysisAvailable -> "实时找边不可用 · 拍摄后可手动裁剪"
+                edgeState.found -> "已框选文档 · 拍摄后仍可手动微调四角"
+                else -> "让文档尽量占满取景框，边缘清晰"
+            }
             Text(
-                text = "保持纸面平整，让文档尽量占满取景框",
+                text = hintText,
                 style = MaterialTheme.typography.bodySmall,
                 color = Color.White.copy(alpha = 0.74f),
                 textAlign = TextAlign.Center,

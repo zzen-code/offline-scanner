@@ -52,6 +52,12 @@ class DiagnosticsLog(private val file: File) {
     private val _entries = MutableStateFlow<List<DiagnosticEntry>>(emptyList())
     val entries: StateFlow<List<DiagnosticEntry>> = _entries.asStateFlow()
 
+    // 实时找边以约 6 帧/秒运行，若每帧写盘会拖慢相机。这里在内存中保留最近每次检测耗时，
+    // 复制诊断报告时随报告输出；真正落盘的仍是有上限的事件日志。
+    private val detectionSamplesMs = ArrayDeque<Long>()
+    private var detectionTotal = 0L
+    private var detectionFailures = 0L
+
     init {
         loadFromDisk()
     }
@@ -71,9 +77,23 @@ class DiagnosticsLog(private val file: File) {
         append(DiagnosticLevel.ERROR, tag, message, throwable?.toLogStack())
     }
 
+    /** 记录一次实时找边检测耗时，不单独写盘；会出现在复制出的诊断报告中。 */
+    @Synchronized
+    fun recordDetectionSample(durationMs: Long, found: Boolean) {
+        detectionTotal++
+        if (!found) detectionFailures++
+        if (detectionSamplesMs.size >= MAX_DETECTION_SAMPLES) {
+            detectionSamplesMs.removeFirst()
+        }
+        detectionSamplesMs.addLast(durationMs.coerceAtLeast(0L))
+    }
+
     @Synchronized
     fun clear() {
         _entries.value = emptyList()
+        detectionSamplesMs.clear()
+        detectionTotal = 0L
+        detectionFailures = 0L
         persist(emptyList())
     }
 
@@ -98,6 +118,12 @@ class DiagnosticsLog(private val file: File) {
                     }
                     appendLine()
                 }
+            }
+            appendLine("---- 实时找边检测耗时（最近 ${detectionSamplesMs.size} 次，毫秒，旧→新；累计 $detectionTotal 次，未找到 $detectionFailures 次）----")
+            if (detectionSamplesMs.isEmpty()) {
+                appendLine("（本次进程尚无实时找边检测记录）")
+            } else {
+                appendLine(detectionSamplesMs.joinToString(", "))
             }
         }
     }
@@ -185,6 +211,7 @@ class DiagnosticsLog(private val file: File) {
 
     companion object {
         const val MAX_ENTRIES = 200
+        const val MAX_DETECTION_SAMPLES = 40
         private const val MAX_TAG_LENGTH = 40
         private const val MAX_MESSAGE_LENGTH = 4_000
         private const val MAX_STACK_LENGTH = 20_000

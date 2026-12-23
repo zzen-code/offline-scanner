@@ -8,6 +8,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.offlinescanner.app.BuildConfig
 import com.offlinescanner.app.OfflineScannerApp
+import com.offlinescanner.app.cv.OpenCvRuntime
 
 data class DiagnosticEnvironment(
     val appVersion: String,
@@ -15,6 +16,7 @@ data class DiagnosticEnvironment(
     val device: String,
     val abi: String,
     val openCvStatus: String,
+    val openCvReady: Boolean,
     val crashHandlerEnabled: Boolean,
 ) {
     fun asHeader(): String = buildString {
@@ -32,13 +34,19 @@ class DiagnosticsViewModel(private val app: OfflineScannerApp) : ViewModel() {
 
     val entries = app.diagnostics.entries
 
+    private val openCv = OpenCvRuntime.result
+
     val environment = DiagnosticEnvironment(
         appVersion = "离线扫描 v${BuildConfig.VERSION_NAME}",
         androidVersion = "Android ${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）",
         device = "${Build.MANUFACTURER} ${Build.MODEL}",
         abi = Build.SUPPORTED_ABIS.joinToString(" / "),
-        // 阶段一尚未引入 OpenCV，明确显示“未接入”，不伪造初始化成功状态。
-        openCvStatus = "未接入（阶段二接入）",
+        openCvStatus = when {
+            openCv == null -> "尚未初始化"
+            openCv.success -> "已初始化 · v${openCv.version} · ${openCv.durationMs} ms"
+            else -> "初始化失败：${openCv.error ?: "未知错误"} · ${openCv.durationMs} ms"
+        },
+        openCvReady = openCv?.success == true,
         crashHandlerEnabled = true,
     )
 

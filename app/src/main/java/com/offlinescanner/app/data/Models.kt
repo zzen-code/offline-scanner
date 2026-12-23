@@ -88,6 +88,14 @@ fun ocrFileName(pageNumber: Int): String = "page_${pageNumber}_ocr.txt"
 
 fun exportPdfFileName(docId: String): String = "export_${docId}.pdf"
 
+private val RAW_FILE_NAME_REGEX = Regex("^page_(\\d+)_raw\\.jpg$")
+
+fun pageNumberFromRawFileName(rawFile: String): Int? =
+    RAW_FILE_NAME_REGEX.matchEntire(rawFile)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+fun processedFileNameFor(rawFile: String): String? =
+    pageNumberFromRawFileName(rawFile)?.let(::processedFileName)
+
 fun FilterType.displayName(): String = when (this) {
     FilterType.ORIGINAL -> "原图"
     FilterType.ENHANCE -> "增亮增强"

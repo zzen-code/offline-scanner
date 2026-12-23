@@ -23,7 +23,7 @@ class CameraViewModel(
     data class UiState(val saving: Boolean = false)
 
     sealed interface Event {
-        data class Saved(val docId: String) : Event
+        data class Saved(val docId: String, val pageId: String) : Event
         data class Message(val text: String) : Event
     }
 
@@ -48,8 +48,9 @@ class CameraViewModel(
             try {
                 val outcome = repository.addCameraImage(targetDocId, tempFile)
                 val document = outcome.document
-                if (outcome.addedPages > 0 && document != null) {
-                    eventChannel.send(Event.Saved(document.docId))
+                val addedPage = document?.pages?.lastOrNull()
+                if (outcome.addedPages > 0 && document != null && addedPage != null) {
+                    eventChannel.send(Event.Saved(document.docId, addedPage.id))
                 } else {
                     eventChannel.send(
                         Event.Message(outcome.failures.firstOrNull() ?: "照片处理失败，请重试"),

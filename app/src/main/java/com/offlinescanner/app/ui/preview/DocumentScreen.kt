@@ -1,11 +1,13 @@
 package com.offlinescanner.app.ui.preview
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -32,6 +35,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -55,12 +59,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.offlinescanner.app.OfflineScannerApp
 import com.offlinescanner.app.R
 import com.offlinescanner.app.data.MAX_IMPORT_IMAGES
 import com.offlinescanner.app.data.PageMeta
@@ -75,9 +82,12 @@ import java.io.File
 fun DocumentScreen(
     onBack: () -> Unit,
     onOpenPage: (String) -> Unit,
+    onEditPage: (String) -> Unit,
     onAddFromCamera: () -> Unit,
     viewModel: DocumentViewModel,
 ) {
+    val context = LocalContext.current
+    val app = remember(context) { context.applicationContext as OfflineScannerApp }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var pageToDelete by remember { mutableStateOf<PageMeta?>(null) }
@@ -101,7 +111,15 @@ fun DocumentScreen(
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
+                is DocumentViewModel.Event.OpenCrop -> onEditPage(event.pageId)
                 is DocumentViewModel.Event.Message -> snackbarHostState.showSnackbar(event.text)
+                is DocumentViewModel.Event.SharePdf -> {
+                    runCatching { launchPdfShare(context, event.file) }.onFailure { error ->
+                        app.diagnostics.error("PDF", "唤起系统分享失败", error)
+                        snackbarHostState.showSnackbar("无法分享 PDF：${error.message ?: "请查看诊断日志"}")
+                    }
+                }
+
                 DocumentViewModel.Event.Deleted -> onBack()
             }
         }
@@ -184,9 +202,19 @@ fun DocumentScreen(
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "每页均保存全分辨率正向原图，可点击查看。矫正与滤镜的成品图将在阶段二生成。",
+                                    text = "每页保留全分辨率正向原图；可裁剪、切换滤镜并导出多页 PDF，全部在本机完成。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        if (document.pages.isNotEmpty()) {
+                            item {
+                                DocumentPdfActions(
+                                    enabled = !state.busy,
+                                    onExport = { viewModel.exportPdf(share = false) },
+                                    onShare = { viewModel.exportPdf(share = true) },
                                 )
                             }
                         }
@@ -198,15 +226,16 @@ fun DocumentScreen(
                                 items = document.pages,
                                 key = { _, page -> page.id },
                             ) { index, page ->
-                                val rawFile = remember(page.rawFile) {
-                                    viewModel.rawFileFor(page)
+                                val displayFile = remember(page.processedFile, page.rawFile) {
+                                    viewModel.displayFileFor(page)
                                 }
                                 PageCard(
                                     displayIndex = index,
                                     page = page,
-                                    rawFile = rawFile,
+                                    displayFile = displayFile,
                                     enabled = !state.busy,
-                                    onOpen = { onOpenPage(page.id) },
+                                    onView = { onOpenPage(page.id) },
+                                    onEdit = { onEditPage(page.id) },
                                     onDelete = { pageToDelete = page },
                                 )
                             }
@@ -238,7 +267,7 @@ fun DocumentScreen(
         AlertDialog(
             onDismissRequest = { if (!state.busy) pageToDelete = null },
             title = { Text("删除这一页？") },
-            text = { Text("将删除第 ${displayIndex + 1} 页的全分辨率原图，操作不可恢复。") },
+            text = { Text("将删除第 ${displayIndex + 1} 页的原图与已生成成品图，操作不可恢复。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -269,7 +298,7 @@ fun DocumentScreen(
             onDismissRequest = { if (!state.busy) confirmDeleteDocument = false },
             title = { Text("删除整个文档？") },
             text = {
-                Text("将删除「${document.name}」的全部 ${document.pages.size} 页原图及后续生成的处理结果，操作不可恢复。")
+                Text("将删除「${document.name}」的全部 ${document.pages.size} 页原图、成品图与导出的 PDF，操作不可恢复。")
             },
             confirmButton = {
                 TextButton(
@@ -348,23 +377,71 @@ private fun DocumentBottomBar(
 }
 
 @Composable
+private fun DocumentPdfActions(
+    enabled: Boolean,
+    onExport: () -> Unit,
+    onShare: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        FilledTonalButton(
+            onClick = onExport,
+            enabled = enabled,
+            modifier = Modifier.weight(1f).height(46.dp),
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+        ) {
+            Text("导出 PDF")
+        }
+        OutlinedButton(
+            onClick = onShare,
+            enabled = enabled,
+            modifier = Modifier.weight(1f).height(46.dp),
+            shape = RoundedCornerShape(14.dp),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Share,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("分享 PDF")
+        }
+    }
+}
+
+private fun launchPdfShare(context: Context, file: File) {
+    if (!file.isFile) throw IllegalStateException("PDF 文件不存在")
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "application/pdf"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri("PDF", uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(sendIntent, "分享 PDF"))
+}
+
+@Composable
 private fun PageCard(
     displayIndex: Int,
     page: PageMeta,
-    rawFile: File?,
+    displayFile: File?,
     enabled: Boolean,
-    onOpen: () -> Unit,
+    onView: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val shape = RoundedCornerShape(20.dp)
-    val fileSize = remember(rawFile?.absolutePath, rawFile?.lastModified()) {
-        if (rawFile != null && rawFile.isFile) rawFile.length() else 0L
+    val fileSize = remember(displayFile?.absolutePath, displayFile?.lastModified()) {
+        if (displayFile != null && displayFile.isFile) displayFile.length() else 0L
     }
+    val processed = page.processedFile != null
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .clickable(enabled = enabled, onClick = onOpen),
+        modifier = Modifier.fillMaxWidth(),
         shape = shape,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
@@ -375,8 +452,8 @@ private fun PageCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FileImage(
-                file = rawFile,
-                contentDescription = "第 ${displayIndex + 1} 页原图缩略图",
+                file = displayFile,
+                contentDescription = "第 ${displayIndex + 1} 页${if (processed) "成品图" else "原图"}缩略图",
                 modifier = Modifier
                     .width(104.dp)
                     .height(136.dp)
@@ -407,7 +484,7 @@ private fun PageCard(
                     }
                 }
                 Text(
-                    text = "${page.source.displayName()} · ${page.width} × ${page.height} px",
+                    text = "${page.source.displayName()} · 原图 ${page.width} × ${page.height} px",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -415,13 +492,21 @@ private fun PageCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.primaryContainer,
+                        color = if (processed) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        },
                     ) {
                         Text(
-                            text = page.filter.displayName(),
+                            text = if (processed) page.filter.displayName() else "待处理",
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            color = if (processed) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
                         )
                     }
                     Spacer(Modifier.width(8.dp))
@@ -431,12 +516,27 @@ private fun PageCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "点击查看全分辨率原图",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onView,
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text("查看")
+                    }
+                    TextButton(
+                        onClick = onEdit,
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(if (processed) "重新裁剪" else "裁剪 / 滤镜")
+                    }
+                }
             }
         }
     }

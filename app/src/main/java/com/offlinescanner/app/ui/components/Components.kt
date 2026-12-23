@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -27,6 +26,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import com.offlinescanner.app.cv.ImageSampling
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -66,7 +66,9 @@ fun FileImage(
             ImageLoadState.Missing
         } else {
             withContext(Dispatchers.IO) {
-                val decoded = runCatching { decodeSampledBitmap(file, maxDimension) }.getOrNull()
+                val decoded = runCatching {
+                    ImageSampling.decodeSampledBitmap(file, maxDimension)
+                }.getOrNull()
                 if (decoded != null) ImageLoadState.Ready(decoded) else ImageLoadState.Failed
             }
         }
@@ -106,36 +108,6 @@ fun FileImage(
             )
         }
     }
-}
-
-private fun decodeSampledBitmap(file: File, maxDimension: Int): Bitmap? {
-    if (!file.isFile) return null
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, bounds)
-    val sourceWidth = bounds.outWidth
-    val sourceHeight = bounds.outHeight
-    if (sourceWidth <= 0 || sourceHeight <= 0) return null
-
-    val target = maxDimension.coerceAtLeast(64)
-    var sample = 1
-    while (maxOf(sourceWidth, sourceHeight) / sample > target) {
-        sample *= 2
-    }
-
-    var attempt = sample
-    while (attempt <= 128) {
-        try {
-            val options = BitmapFactory.Options().apply {
-                inSampleSize = attempt
-                inScaled = false
-                inPreferredConfig = if (target <= 512) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
-            }
-            return BitmapFactory.decodeFile(file.absolutePath, options)
-        } catch (_: OutOfMemoryError) {
-            attempt *= 2
-        }
-    }
-    return null
 }
 
 /** 相机与全屏原图预览使用黑色背景时，强制系统栏图标为浅色；退出时恢复原状态。 */
